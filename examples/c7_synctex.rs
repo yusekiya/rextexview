@@ -70,6 +70,88 @@ fn synctex_view(line: usize, tex: &str, pdf: &str) -> Vec<View> {
     res
 }
 
+/// 最初の結果と同じページの矩形を、上から順に（重複を除いて）並べる。
+/// `synctex view` は 1 行に複数の矩形を返すことがあり、その順番は上から順とは限らない。
+fn page_boxes(all: &[View]) -> Vec<View> {
+    let Some(first) = all.first() else {
+        return Vec::new();
+    };
+    let mut v: Vec<View> = all
+        .iter()
+        .filter(|r| r.page == first.page)
+        .copied()
+        .collect();
+    v.sort_by(|a, b| a.v.total_cmp(&b.v).then(a.h.total_cmp(&b.h)));
+    v.dedup_by(|a, b| a.v == b.v && a.h == b.h && a.w == b.w && a.hh == b.hh);
+    v
+}
+
+/// 提案する選び方（検証 7 の 2 回目で決めた案）。
+/// TeX はページを出力した時点で読んでいた行の番号を、そのページの箱（本文全体、柱、ページ番号、表題）に付ける。
+/// そのため、ある行の結果に前のページの箱が混ざり、しかも先頭に来ることがある。
+/// 1. 幅か高さが 0 の結果と、ページの高さの半分より高い結果（ページ全体の箱）を除く。
+/// 2. 残りのうち最後のページを選ぶ（混ざる箱は、内容のあるページより前のページにある）。
+/// 3. そのページの矩形を上から順に並べる（重複は除く）。残りがなければ page_boxes に戻る。
+fn pick_boxes(all: &[View], page_h: impl Fn(i32) -> f32) -> Vec<View> {
+    let kept: Vec<View> = all
+        .iter()
+        .filter(|r| r.w > 0.0 && r.hh > 0.0 && r.hh <= page_h(r.page) / 2.0)
+        .copied()
+        .collect();
+    let Some(last) = kept.iter().map(|r| r.page).max() else {
+        return page_boxes(all);
+    };
+    let on_page: Vec<View> = kept.into_iter().filter(|r| r.page == last).collect();
+    page_boxes(&on_page)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Proposed,
+    FirstPage,
+    First,
+}
+
+impl Pick {
+    fn next(self) -> Pick {
+        match self {
+            Pick::Proposed => Pick::FirstPage,
+            Pick::FirstPage => Pick::First,
+            Pick::First => Pick::Proposed,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Pick::Proposed => "提案（0 幅・ページ大を除き最後のページ）",
+            Pick::FirstPage => "最初の結果と同じページの全部",
+            Pick::First => "最初の結果だけ",
+        }
+    }
+
+    fn boxes(self, all: &[View], pages: &[PageInfo]) -> Vec<View> {
+        match self {
+            Pick::Proposed => pick_boxes(all, |p| {
+                pages
+                    .get((p - 1) as usize)
+                    .map_or(f32::MAX, |i| i.media[3] - i.media[1])
+            }),
+            Pick::FirstPage => page_boxes(all),
+            Pick::First => all.first().copied().into_iter().collect(),
+        }
+    }
+}
+
+/// SyncTeX の矩形 [h, v-H, h+W, v] を (dx, dy) だけずらした MuPDF の Rect。
+fn rect_of(v: &View, dx: f32, dy: f32) -> Rect {
+    Rect {
+        x0: v.h - dx,
+        y0: v.v - v.hh - dy,
+        x1: v.h + v.w - dx,
+        y1: v.v - dy,
+    }
+}
+
 fn synctex_edit(page: i32, x: f32, y: f32, pdf: &str) -> Option<(String, usize)> {
     let out = Command::new("synctex")
         .args(["edit", "-o", &format!("{page}:{x}:{y}:{pdf}")])
@@ -200,12 +282,12 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // 各行の forward 結果（最初の結果を使う）
-    let mut items: Vec<(usize, View, usize)> = Vec::new();
+    // 各行の forward 結果（すべての結果を持つ。先頭が synctex view の最初の結果）
+    let mut items: Vec<(usize, Vec<View>)> = Vec::new();
     for line in from..=to.min(src_lines.len()) {
         let r = synctex_view(line, &tex, &pdf);
-        if let Some(v) = r.first() {
-            items.push((line, *v, r.len()));
+        if !r.is_empty() {
+            items.push((line, r));
         }
     }
     if items.is_empty() {
@@ -217,7 +299,7 @@ fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--show") {
         let base = opt("--mouse-base")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+            .unwrap_or(0); // Rex の SGR-Pixels は 0 始まり（検証 4）
         return show(&doc, &pdf, &src_lines, &pages, &items, base);
     }
     report(&doc, &pdf, &tex, &tex_abs, &src_lines, &pages, &items)
@@ -230,7 +312,7 @@ fn report(
     tex_abs: &str,
     src_lines: &[&str],
     pages: &[PageInfo],
-    items: &[(usize, View, usize)],
+    items: &[(usize, Vec<View>)],
 ) -> anyhow::Result<()> {
     println!("PDF: {pdf}  TeX: {tex}");
     for (i, p) in pages.iter().enumerate() {
@@ -245,9 +327,10 @@ fn report(
     }
     let any_crop = pages.iter().any(|p| p.crop.is_some());
     println!(
-        "\n{:>4} {:>2} {:>2} {:>7} {:>7} {:>6} {:>5} | {:>6} {:>6} {:>3} | {:>4}{} | 抽出した文字（矩形 [h, v-H, h+W, v]）",
+        "\n{:>4} {:>2} {:>2} {:>2} {:>7} {:>7} {:>6} {:>5} | {:>6} {:>6} {:>3} | {:>4}{} {:>4} | 抽出した文字（最初の矩形 [h, v-H, h+W, v]）",
         "行",
         "件",
+        "頁内",
         "p",
         "h",
         "v",
@@ -257,12 +340,16 @@ fn report(
         "逆(字)",
         "abs",
         "一致",
-        if any_crop { " 補正後" } else { "" }
+        if any_crop { " 補正後" } else { "" },
+        "全部"
     );
 
     let (mut ok_fwd, mut ok_fwd_c, mut ok_pt, mut ok_ch, mut ok_abs) = (0, 0, 0, 0, 0);
+    let (mut ok_all, mut multi, mut first_not_top) = (0, 0, 0);
+    let (mut ok_prop, mut page_moved) = (0, 0);
     let mut cache: Vec<Option<TextPage>> = (0..pages.len()).map(|_| None).collect();
-    for (line, v, count) in items {
+    for (line, all) in items {
+        let (v, count) = (&all[0], all.len());
         let pi = (v.page - 1) as usize;
         let Some(info) = pages.get(pi) else { continue };
         if cache[pi].is_none() {
@@ -298,6 +385,49 @@ fn report(
         };
         ok_fwd_c += usize::from(m_c);
 
+        // 同じページの矩形をすべて使った場合（上から順に文字をつなげて比べる）
+        let boxes = page_boxes(all);
+        let (bx, by) = if info.crop.is_some() {
+            (dx, dy)
+        } else {
+            (0.0, 0.0)
+        };
+        let all_txt: String = boxes
+            .iter()
+            .map(|b| text_in(tp, rect_of(b, bx, by)).0)
+            .collect();
+        let m_all = matches(&all_txt, source);
+        ok_all += usize::from(m_all);
+        multi += usize::from(boxes.len() > 1);
+        // 提案する選び方（ページが変わることがある）
+        let prop = Pick::Proposed.boxes(all, pages);
+        let pp = prop.first().map_or(v.page, |b| b.page);
+        page_moved += usize::from(pp != v.page);
+        let m_prop = if pp == v.page {
+            let txt: String = prop
+                .iter()
+                .map(|b| text_in(tp, rect_of(b, bx, by)).0)
+                .collect();
+            matches(&txt, source)
+        } else {
+            let pinfo = &pages[(pp - 1) as usize];
+            let (qx, qy) = if pinfo.crop.is_some() {
+                pinfo.offset()
+            } else {
+                (0.0, 0.0)
+            };
+            let tp2 = doc
+                .load_page(pp - 1)?
+                .to_text_page(TextPageFlags::empty())?;
+            let txt: String = prop
+                .iter()
+                .map(|b| text_in(&tp2, rect_of(b, qx, qy)).0)
+                .collect();
+            matches(&txt, source)
+        };
+        ok_prop += usize::from(m_prop);
+        first_not_top += usize::from(boxes.len() > 1 && (boxes[0].v != v.v || boxes[0].h != v.h));
+
         // 逆方向 1: view が返した点 (x, y) から
         let back_pt = synctex_edit(v.page, v.x, v.y, pdf).map(|(_, l)| l);
         ok_pt += usize::from(back_pt == Some(*line));
@@ -319,7 +449,8 @@ fn report(
             &txt
         };
         println!(
-            "{line:>4} {count:>2} {:>2} {:>7.2} {:>7.2} {:>6.1} {:>5.1} | {:>6} {:>6} {:>3} | {:>4}{} | {}",
+            "{line:>4} {count:>2} {:>4} {:>2} {:>7.2} {:>7.2} {:>6.1} {:>5.1} | {:>6} {:>6} {:>3} | {:>4}{} {:>4} | {}",
+            boxes.len(),
             v.page,
             v.h,
             v.v,
@@ -334,6 +465,7 @@ fn report(
             } else {
                 String::new()
             },
+            if m_all { "○" } else { "×" },
             fit(shown.trim(), 50)
         );
     }
@@ -346,6 +478,20 @@ fn report(
         } else {
             String::new()
         }
+    );
+    println!(
+        "順方向（最初の結果と同じページの矩形をすべて使う）: 一致 {ok_all}/{n}{}",
+        if any_crop {
+            "（CropBox 補正後）"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "  矩形が 2 件以上ある行 {multi}/{n}、そのうち最初の結果が一番上の矩形でない行 {first_not_top}"
+    );
+    println!(
+        "順方向（提案: 幅か高さが 0 の結果とページ大の結果を除き、最後のページの矩形をすべて使う）: 一致 {ok_prop}/{n}、最初の結果とページが変わった行 {page_moved}"
     );
     println!(
         "逆方向: view の点から元の行に戻る {ok_pt}/{n}、矩形内の最初の文字から戻る {ok_ch}/{n}"
@@ -362,7 +508,7 @@ fn show(
     pdf: &str,
     src_lines: &[&str],
     pages: &[PageInfo],
-    items: &[(usize, View, usize)],
+    items: &[(usize, Vec<View>)],
     base: u32,
 ) -> anyhow::Result<()> {
     let screen = Screen::enter()?;
@@ -370,6 +516,7 @@ fn show(
     let (cw, ch, _) = cell_size(&rx);
     out("\x1b[?1000h\x1b[?1006h\x1b[?1016h");
     let (mut idx, mut correct, mut msg) = (0usize, true, String::new());
+    let mut pick = Pick::Proposed; // a で切り替える
     let mut cur = (
         1.0f32,
         Rect {
@@ -383,7 +530,11 @@ fn show(
     let mut redraw = true;
     loop {
         let g = Geom::now();
-        let (line, v, _) = items[idx];
+        let (line, all) = (&items[idx].0, &items[idx].1);
+        let line = *line;
+        let boxes = pick.boxes(all, pages);
+        // 表示するページと十字は、選んだ矩形の先頭（なければ最初の結果）に合わせる
+        let v = boxes.first().copied().unwrap_or(all[0]);
         if redraw {
             let info = &pages[(v.page - 1) as usize];
             let page = doc.load_page(v.page - 1)?;
@@ -403,13 +554,19 @@ fn show(
                     ((y - dy - b.y0) * scale) as i64,
                 )
             };
-            let (x0, y0) = to_px(v.h, v.v - v.hh);
-            let (x1, y1) = to_px(v.h + v.w, v.v);
+            let rects: Vec<(i64, i64, i64, i64)> = boxes
+                .iter()
+                .map(|r| {
+                    let (x0, y0) = to_px(r.h, r.v - r.hh);
+                    let (x1, y1) = to_px(r.h + r.w, r.v);
+                    (x0, y0, x1, y1)
+                })
+                .collect();
             let (px, py) = to_px(v.x, v.y);
-            mark(&mut pix, x0, y0, x1, y1, px, py);
+            mark(&mut pix, &rects, px, py);
             let mut png = Vec::new();
             pix.write_to(&mut png, ImageFormat::PNG)?;
-            out(&format!("\x1b[2J\x1b[H{}", delete_image(1)));
+            out(&format!("\x1b[H\x1b[J{}", delete_image(1)));
             out(&transmit_direct("a=T,i=1,f=100,C=1", 2, &png));
             cur = (scale, b, v.page);
             if msg.is_empty() {
@@ -424,12 +581,15 @@ fn show(
             g.rows - 2,
             &fit(
                 &format!(
-                    "行 {line}  p{} h={:.1} v={:.1} W={:.1} H={:.1}  CropBox 補正={}  j/k: 次/前の行  c: 補正切替  クリック: 逆方向  q: 終了",
+                    "行 {line}  p{} h={:.1} v={:.1} W={:.1} H={:.1}  矩形 {}（{}件中、a: {}）  CropBox 補正={}  j/k: 次/前の行  c: 補正切替  クリック: 逆方向  q: 終了",
                     v.page,
                     v.h,
                     v.v,
                     v.w,
                     v.hh,
+                    boxes.len(),
+                    all.len(),
+                    pick.name(),
                     if correct { "あり" } else { "なし" }
                 ),
                 g.cols,
@@ -451,6 +611,10 @@ fn show(
             }
             Ok(Ev::Key(b'c')) => {
                 correct = !correct;
+                redraw = true;
+            }
+            Ok(Ev::Key(b'a')) => {
+                pick = pick.next();
                 redraw = true;
             }
             Ok(Ev::Csi(s)) => {
@@ -483,7 +647,7 @@ fn show(
 }
 
 /// 矩形を黄色く塗って赤枠を付け、(px, py) に青い十字を描く。
-fn mark(pix: &mut mupdf::Pixmap, x0: i64, y0: i64, x1: i64, y1: i64, px: i64, py: i64) {
+fn mark(pix: &mut mupdf::Pixmap, rects: &[(i64, i64, i64, i64)], px: i64, py: i64) {
     let (w, h, n, stride) = (
         pix.width() as i64,
         pix.height() as i64,
@@ -497,16 +661,18 @@ fn mark(pix: &mut mupdf::Pixmap, x0: i64, y0: i64, x1: i64, y1: i64, px: i64, py
             f(&mut s[i..i + 3]);
         }
     };
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            if x == x0 || x == x1 || y == y0 || y == y1 {
-                put(x, y, &|p| p.copy_from_slice(&[230, 0, 0]));
-            } else {
-                put(x, y, &|p| {
-                    p[0] = ((p[0] as u16 + 255) / 2) as u8;
-                    p[1] = ((p[1] as u16 + 230) / 2) as u8;
-                    p[2] /= 2;
-                });
+    for &(x0, y0, x1, y1) in rects {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if x == x0 || x == x1 || y == y0 || y == y1 {
+                    put(x, y, &|p| p.copy_from_slice(&[230, 0, 0]));
+                } else {
+                    put(x, y, &|p| {
+                        p[0] = ((p[0] as u16 + 255) / 2) as u8;
+                        p[1] = ((p[1] as u16 + 230) / 2) as u8;
+                        p[2] /= 2;
+                    });
+                }
             }
         }
     }

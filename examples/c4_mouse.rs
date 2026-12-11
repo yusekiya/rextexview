@@ -53,7 +53,8 @@ fn main() -> anyhow::Result<()> {
         cw,
         ch,
         pixels,
-        base: if use_crossterm { 0 } else { 1 },
+        // Rex の SGR-Pixels は 0 始まり（検証 4 で x=0 を観測）。crossterm は受け取った値から 1 を引いて返す。
+        base: 0,
         seq: 0,
         min: (u32::MAX, u32::MAX),
         counts: [0; 4],

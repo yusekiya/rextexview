@@ -64,22 +64,12 @@ fn focused(window: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// JSON のどこかにある "block:" で始まる block_id / id を探す。
-fn find_block_id(v: &Value) -> Option<String> {
-    match v {
-        Value::Object(m) => {
-            for k in ["block_id", "id"] {
-                if let Some(s) = m.get(k).and_then(Value::as_str)
-                    && s.starts_with("block:")
-                {
-                    return Some(s.to_string());
-                }
-            }
-            m.values().find_map(find_block_id)
-        }
-        Value::Array(a) => a.iter().find_map(find_block_id),
-        _ => None,
-    }
+/// `rex split --json` の出力から、新しいブロックの ID（`block_ids[0]`）を取る。
+/// 出力の形: {"anchor_id": "block:…", "block_ids": ["block:…"], "split_ids": ["split:…"], "revision": N}
+/// anchor_id は分割の基準にしたブロック（自分）なので使わない。
+fn new_block_id(out: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(out).ok()?;
+    v["block_ids"][0].as_str().map(str::to_string)
 }
 
 fn check(results: &mut Vec<String>, name: &str, window: &str, want: &str, want_name: &str) {
@@ -131,11 +121,7 @@ fn main() -> anyhow::Result<()> {
         PROBE,
     ]);
     println!("    出力: {}", out.trim());
-    let a = serde_json::from_str::<Value>(&out)
-        .ok()
-        .as_ref()
-        .and_then(find_block_id);
-    let Some(a) = a else {
+    let Some(a) = new_block_id(&out) else {
         bail!("A のブロック ID が出力から取れませんでした")
     };
     check(
@@ -163,11 +149,7 @@ fn main() -> anyhow::Result<()> {
         "split", "-b", &me, "--split", "below", "--ratio", "30", "--label", "rtv-c6-b", "--json",
         "--", "sh", "-c", PROBE,
     ]);
-    let b = serde_json::from_str::<Value>(&out)
-        .ok()
-        .as_ref()
-        .and_then(find_block_id);
-    let Some(b) = b else {
+    let Some(b) = new_block_id(&out) else {
         bail!("B のブロック ID が出力から取れませんでした")
     };
     check(&mut results, "C 既定の split", &window, &b, "B");
@@ -199,4 +181,29 @@ fn main() -> anyhow::Result<()> {
     std::io::stdin().read_line(&mut line)?;
     rex(&["block", "close", &a, &b]);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::new_block_id;
+
+    #[test]
+    fn split_json() {
+        // Rex 1.0.1 の `rex split --json` の実際の出力（検証 6 の 1 回目）
+        let out = r#"{
+  "anchor_id": "block:01a26687-527d-7e82-9bd3-9ad3109fe0e7",
+  "block_ids": [
+    "block:01a266d5-1aec-7985-b1c2-64d3d430a407"
+  ],
+  "split_ids": [
+    "split:01a266d5-1afc-76e5-b1f1-2031b609d513"
+  ],
+  "revision": 186
+}"#;
+        assert_eq!(
+            new_block_id(out).as_deref(),
+            Some("block:01a266d5-1aec-7985-b1c2-64d3d430a407")
+        );
+        assert_eq!(new_block_id("Error: something"), None);
+    }
 }

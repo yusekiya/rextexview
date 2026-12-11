@@ -5,8 +5,11 @@
 //! キー: j/k 3 行  d/u 半画面  f/b/Space 1 画面  J/K 前後のページ  g/G 先頭/末尾
 //!       a 末尾まで自動スクロール（1 行ずつ 60 Hz）して、直後の往復時間を測る  q 終了
 //!
-//! 実行: cargo run --release --features mupdf --example c9_remote_scroll -- <PDF> [--transfer f|d] [--prefetch N] [--max-width PX]
+//! 実行: cargo run --release --features mupdf --example c9_remote_scroll -- <PDF> [--transfer f|d] [--prefetch N] [--max-width PX] [--storage]
 //!   --transfer の既定: REX_BLOCK があれば f（ファイル渡し）、なければ d（base64 直送）
+//!   --budget MB: 端末に置いておく画像の量の上限（RGBA に展開した大きさ。既定 100）。Rex は約 113〜135 MB を超えると古い画像を消す
+//!   --storage: スクロールはせず、全ページを 1 枚ずつ転送し、そのたびに送った画像が端末に残っているかを問い合わせる
+//!              （端末の画像の保存量の上限を調べる）
 #[path = "common/mod.rs"]
 mod common;
 
@@ -38,6 +41,8 @@ struct Bench {
     pending: HashMap<u32, usize>,
     keys: Vec<u8>,
     acked: usize,
+    /// 配置（q=1）に ENOENT が返った画像。端末に消されたので送り直す
+    lost: Vec<u32>,
 }
 
 impl Bench {
@@ -51,6 +56,10 @@ impl Bench {
                     && id == want
                 {
                     return Some(at.duration_since(t0).as_secs_f64() * 1000.0);
+                }
+                if msg.starts_with("ENOENT") && !self.pending.contains_key(&id) {
+                    self.lost.push(id);
+                    return None;
                 }
                 if let Some(i) = self.pending.remove(&id) {
                     let s = &mut self.stats[i];
@@ -114,6 +123,7 @@ fn main() -> anyhow::Result<()> {
     let max_w: u32 = opt("--max-width")
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
+    let budget_mb: u64 = opt("--budget").and_then(|s| s.parse().ok()).unwrap_or(100);
 
     let doc = Document::open(pdf.as_str())?;
     let n = doc.page_count()? as usize;
@@ -155,9 +165,29 @@ fn main() -> anyhow::Result<()> {
         pending: HashMap::new(),
         keys: Vec::new(),
         acked: 0,
+        lost: Vec::new(),
     };
     let rtt0 = bench.rtt(&rx);
+    if args.iter().any(|a| a == "--storage") {
+        let lines = storage_test(&rx, &doc, &slots, &scales, &transfer, &dir, &g)?;
+        drop(screen);
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("c9: {pdf}  {n} ページ  転送 t={transfer}  ページ {target_w}px 幅");
+        for l in lines {
+            println!("c9: {l}");
+        }
+        return Ok(());
+    }
     let max_scroll = total.saturating_sub(vh);
+    // 端末に置く量の上限から先読みの枚数を決める（見えているのは最大 2 枚として、前後に同じ枚数ずつ）
+    let page_bytes = slots
+        .iter()
+        .map(|s| u64::from(s.w) * u64::from(s.h) * 4)
+        .max()
+        .unwrap_or(1);
+    let max_pages = (budget_mb * 1_000_000 / page_bytes).max(2) as usize;
+    let prefetch = prefetch.min((max_pages - 2) / 2);
+    let mut resent = 0usize;
     let mut resident: HashSet<u32> = HashSet::new();
     let mut placed: Vec<u32> = Vec::new();
     let mut scroll = 0u32;
@@ -193,8 +223,8 @@ fn main() -> anyhow::Result<()> {
                     bench.stats.push(st);
                 }
             }
-            // 遠いページの画像を消す
-            let (lo, hi) = (first.saturating_sub(prefetch + 1), last + prefetch + 1);
+            // 先読みの範囲の外の画像を消す（端末に置く量を上限以下に保つ）
+            let (lo, hi) = (first.saturating_sub(prefetch), last + prefetch);
             resident.retain(|id| {
                 let keep = (lo..=hi).contains(&(*id as usize - 1));
                 if !keep {
@@ -210,7 +240,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             for v in &vis {
-                s += &place_vis(v);
+                // q=1: エラーのときだけ応答させる。ENOENT（端末に消された）なら送り直す
+                s += &place_vis(v).replace(",q=2", ",q=1");
             }
             out(&s);
             placed = vis.iter().map(|v| v.id).collect();
@@ -260,6 +291,11 @@ fn main() -> anyhow::Result<()> {
                 need_place = true;
                 std::thread::sleep(Duration::from_millis(16));
                 bench.pump(&rx, None, Duration::ZERO);
+                for id in std::mem::take(&mut bench.lost) {
+                    if resident.remove(&id) {
+                        resent += 1;
+                    }
+                }
                 if bench.keys.iter().any(|k| matches!(k, b'q' | 3)) {
                     break;
                 }
@@ -277,6 +313,12 @@ fn main() -> anyhow::Result<()> {
         }
         bench.pump(&rx, None, Duration::ZERO);
         need_status |= bench.acked != acked;
+        for id in std::mem::take(&mut bench.lost) {
+            if resident.remove(&id) {
+                resent += 1;
+                need_place = true;
+            }
+        }
         let keys = std::mem::take(&mut bench.keys);
         need_place |= !keys.is_empty();
         let page_top = |i: usize| slots.get(i).map_or(max_scroll, |s| s.y);
@@ -305,8 +347,10 @@ fn main() -> anyhow::Result<()> {
     drop(screen);
     let _ = std::fs::remove_dir_all(&dir);
     println!(
-        "c9: {pdf}  {n} ページ  転送 t={transfer}  先読み {prefetch}  セル {cw}x{ch}px（{src}）  ページ幅 {target_w}px"
+        "c9: {pdf}  {n} ページ  転送 t={transfer}  先読み {prefetch}（上限 {budget_mb} MB、1 ページ {} MB）  セル {cw}x{ch}px（{src}）  ページ幅 {target_w}px",
+        page_bytes / 1_000_000
     );
+    println!("c9: 端末に消されていた画像を送り直した回数: {resent}");
     println!(
         "c9: 開始時の往復（a=q）: {}",
         rtt0.map_or("応答なし".into(), |r| format!("{r:.1} ms"))
@@ -344,6 +388,58 @@ fn main() -> anyhow::Result<()> {
         println!("c9: {extra}");
     }
     Ok(())
+}
+
+/// 全ページを順に転送し、1 枚ごとに、それまでに送った画像が残っているかを a=p（q=0）で問い合わせる。
+/// 端末の中の画像は RGBA に展開されるので、量は 幅 x 高さ x 4 バイトで数える。
+fn storage_test(
+    rx: &Receiver<Ev>,
+    doc: &Document,
+    slots: &[Slot],
+    scales: &[f32],
+    transfer: &str,
+    dir: &std::path::Path,
+    g: &Geom,
+) -> anyhow::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut total = 0u64;
+    let mut gone_seen: HashSet<u32> = HashSet::new();
+    let (row, col) = (g.rows.saturating_sub(1), g.cols.saturating_sub(1));
+    for (p, slot) in slots.iter().enumerate() {
+        let st = send_page(doc, p, scales[p], transfer, dir)?;
+        let reply = wait_kitty(rx, st.page, Duration::from_secs(10)).unwrap_or("応答なし".into());
+        total += u64::from(slot.w) * u64::from(slot.h) * 4;
+        // それまでに送った画像が残っているか
+        let mut gone = Vec::new();
+        for id in 1..=st.page {
+            out(&place_at(row, col, &format!("i={id},p=2,c=1,r=1,q=0")));
+            let r = wait_kitty(rx, id, Duration::from_secs(2)).unwrap_or("応答なし".into());
+            out(&delete_placement(id, 2));
+            if r != "OK" {
+                gone.push(id);
+            }
+        }
+        let newly: Vec<u32> = gone
+            .iter()
+            .copied()
+            .filter(|id| gone_seen.insert(*id))
+            .collect();
+        let l = format!(
+            "p{:>2} 送信 {reply}  展開後の累計 {:>5} MB  残っている {:>2}/{:>2}{}",
+            st.page,
+            total / 1_000_000,
+            st.page as usize - gone.len(),
+            st.page,
+            if newly.is_empty() {
+                String::new()
+            } else {
+                format!("  新たに消えた: {newly:?}")
+            }
+        );
+        line_at(p as u32 % row.max(1), &fit(&l, g.cols));
+        lines.push(l);
+    }
+    Ok(lines)
 }
 
 fn send_page(
