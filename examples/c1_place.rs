@@ -71,7 +71,8 @@ fn main() -> anyhow::Result<()> {
         let max_scroll = (2 * ph + GAP).saturating_sub(vh);
         scroll = scroll.min(max_scroll);
         if full {
-            out(&format!("\x1b[2J{}", delete_all_placements()));
+            // ESC[2J は画像のデータまで消す（libghostty で実測。NOTES.md）ので、ESC[H ESC[J で消す。
+            out(&format!("\x1b[H\x1b[J{}", delete_all_placements()));
         }
         match scene {
             Scene::Static => {

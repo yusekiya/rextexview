@@ -77,7 +77,8 @@ fn queries(rx: &std::sync::mpsc::Receiver<Ev>) -> Vec<String> {
 }
 
 fn draw(g: &Geom, q: &[String], log: &[String]) {
-    out(&format!("\x1b[2J{}", delete_all_placements()));
+    // ESC[2J は画像のデータまで消すので ESC[H ESC[J で消す（ここでは直後に転送し直すので、どちらでも動く）
+    out(&format!("\x1b[H\x1b[J{}", delete_all_placements()));
     let cell = g.cell();
     let (cw, ch) = cell.unwrap_or((0, 0));
     let lines = [
