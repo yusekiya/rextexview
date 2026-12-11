@@ -1,0 +1,6 @@
+[env]
+# mupdf-sys は MuPDF を `make` でビルドする。GNU make 4.x（Homebrew や nix の make）が PATH の先頭にあると、
+# MuPDF の Makefile は `ar cr libmupdf.a @libmupdf.a.in`（応答ファイル）を使う。macOS の ar は
+# 応答ファイルを解釈できず、ビルドが失敗する（Phase 0 で実測。NOTES.md 参照）。
+# 応答ファイルを使わない指定を make に渡す。Linux（GNU ar）でも害はない。
+MAKEFLAGS = "USE_ARGUMENT_FILE=no"

@@ -1,0 +1,5 @@
+/target
+
+# Claude Code のローカル用ファイル
+.claude/settings.local.json
+.claude/.cc-writes/

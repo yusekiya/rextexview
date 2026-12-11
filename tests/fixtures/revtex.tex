@@ -1,0 +1,124 @@
+% revtex4-2（pdfLaTeX、二段組）。英文の論文テンプレートで、段ごとの x 座標を確かめる。
+\documentclass[aps,pra,10pt,twocolumn,superscriptaddress]{revtex4-2}
+\usepackage{amsmath}
+
+\begin{document}
+
+\title{SyncTeX coordinates in a two-column REVTeX document}
+\author{rextexview Phase 0}
+\affiliation{Fixture for the pre-implementation checks}
+\date{December 12, 2026}
+
+\begin{abstract}
+This abstract spans the full width of the page above the two columns.
+Forward search from this line should highlight text in the abstract block.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+
+This document is a fixture for the SyncTeX coordinate check of rextexview.
+Every sentence is written on its own source line, so that a forward search highlights one sentence.
+An inverse search from the rendered page should return the line that holds the clicked word.
+The two-column layout puts the same vertical position on two different horizontal ranges.
+A viewer that ignores the horizontal coordinate would therefore jump to the wrong column.
+We keep the text plain, with no figures, so that the check depends only on text boxes.
+
+\section{Inline and display mathematics}
+
+Inline mathematics such as $a^2 + b^2 = c^2$ appears inside a normal sentence.
+A display equation follows this line.
+\begin{equation}
+  H = -J \sum_{\langle i,j \rangle} \sigma_i \sigma_j - h \sum_i \sigma_i
+  \label{eq:ising}
+\end{equation}
+The line right after Eq.~\eqref{eq:ising} continues the same paragraph.
+A multi-line alignment comes next.
+\begin{align}
+  Z &= \sum_{\{\sigma\}} e^{-\beta H} \\
+  F &= -\beta^{-1} \ln Z
+\end{align}
+The free energy line above is the second row of the alignment.
+
+\section{Filling the first column}
+
+The quick brown fox jumps over the lazy dog in the first sentence of this section.
+Pack my box with five dozen liquor jugs, says the second sentence.
+How vexingly quick daft zebras jump, adds the third sentence.
+Sphinx of black quartz, judge my vow, ends the first group of pangrams.
+The five boxing wizards jump quickly, which starts the second group.
+Jackdaws love my big sphinx of quartz, continues the second group.
+Waltz, nymph, for quick jigs vex Bud, closes the second group.
+These sentences only exist to push later text into the second column.
+A forward search into the second column must move the highlight to the right half of the page.
+An inverse search in the right column must not return a line from the left column.
+We repeat the idea with different words so that every line stays unique.
+Columns in REVTeX are balanced on the last page, which changes their heights.
+The balancing does not change how SyncTeX records the boxes, but it moves them.
+A long paragraph helps to reach the bottom of the first column.
+Here is another sentence that adds a little more length to the paragraph.
+And here is one more, written only to occupy vertical space in the column.
+Typesetting systems break paragraphs into lines with a global optimization.
+That is why a single source line may start in the middle of an output line.
+It may also end in the middle of the next output line.
+SyncTeX therefore reports a box that is not always a full line.
+
+\section{Second column}
+
+This section is likely to start in the second column of the first page.
+If the highlight appears in the left column for this line, the horizontal coordinate is wrong.
+If it appears in the right column but too high or too low, the vertical coordinate is wrong.
+The vertical coordinate reported by SyncTeX is the baseline of the box.
+The height and depth of the box are reported separately.
+A viewer should draw the rectangle from the baseline minus the height to the baseline plus the depth.
+We will compare this rule with the rectangle drawn by the check program.
+More sentences follow to reach the second page.
+The second page checks that the page number is taken from the SyncTeX result.
+Each page is placed in a continuous strip in the viewer.
+The strip position of a page is the sum of the heights of the pages above it plus the gaps.
+A click on the strip must first find the page and then the position inside the page.
+Mistakes in that step show up as an offset of exactly one page height.
+They would be easy to see in this document.
+We finish the paragraph here.
+
+\section{Material for the second page}
+
+This section exists so that the fixture has a second page.
+The first sentence here talks about rasterization at a fixed zoom factor.
+The second sentence mentions that the viewer transfers each page image only once.
+The third sentence says that scrolling only moves the placement of the image.
+The fourth sentence notes that the source rectangle selects the visible part.
+The fifth sentence notes that the pixel offset aligns the image inside a cell.
+The sixth sentence is about the status line at the bottom of the terminal block.
+The seventh sentence describes the dark mode, which inverts the colors of the pixmap.
+The eighth sentence describes the automatic reload that polls the modification time.
+The ninth sentence explains why the reload waits until the file size is stable.
+The tenth sentence explains that a failed reload keeps the previous pages on screen.
+The eleventh sentence is about the jump list that records search and SyncTeX jumps.
+The twelfth sentence is about numeric prefixes such as five j or twelve capital G.
+The thirteenth sentence is about the socket that receives forward search requests.
+The fourteenth sentence is about the hash of the real path of the PDF file.
+The fifteenth sentence is about the label of the block in the Rex window.
+The sixteenth sentence is about the program status sequence sent to Rex.
+The seventeenth sentence is about the program resume sequence and its digest.
+The eighteenth sentence is about returning the focus to the editor block.
+The nineteenth sentence is about remote hosts and the transfer of page images.
+The twentieth sentence is about the throughput of the connection to the remote server.
+The twenty-first sentence is about prefetching the pages around the viewport.
+The twenty-second sentence is about deleting images that are far from the viewport.
+The twenty-third sentence is about the least recently used cache of page images.
+The twenty-fourth sentence is about redrawing everything after a resize of the block.
+The twenty-fifth sentence is about redrawing everything after the client reconnects.
+The twenty-sixth sentence is about the mouse mode that reports pixel coordinates.
+The twenty-seventh sentence is about the fallback to cell coordinates.
+The twenty-eighth sentence is about the inverse search command template.
+The twenty-ninth sentence is about the headless Neovim that forwards the request.
+The thirtieth sentence ends this section on what should be the second page.
+
+\section{Conclusion}
+
+This is the last section of the REVTeX fixture.
+The last line of the document should map back to this source line.
+
+\end{document}

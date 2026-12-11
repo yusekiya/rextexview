@@ -1,0 +1,34 @@
+% pdfLaTeX の article に CropBox を付けた版。全ページの CropBox を MediaBox から四辺 72 bp 内側にする。
+% SyncTeX は CropBox を知らないので、MuPDF のページ座標（CropBox 基準）と原点がずれるはず。
+% そのずれを MediaBox / CropBox から補正できるかを確かめる。
+\documentclass[a4paper]{article}
+\pdfpageattr{/CropBox [72 72 523.28 769.89]}
+
+\begin{document}
+
+\section{Cropped page}
+
+This page has a CropBox that is 72 bp inside the MediaBox on every side.
+A viewer that renders the CropBox shows a smaller page than the paper.
+SyncTeX still measures positions from the top left corner of the paper.
+The check program prints the text that MuPDF finds at the SyncTeX rectangle.
+It does this twice, once without correction and once after subtracting the CropBox offset.
+Only the corrected version should match this source line.
+
+\section{More text}
+
+The quick brown fox jumps over the lazy dog.
+Pack my box with five dozen liquor jugs.
+How vexingly quick daft zebras jump.
+Sphinx of black quartz, judge my vow.
+The five boxing wizards jump quickly.
+Jackdaws love my big sphinx of quartz.
+
+\newpage
+
+\section{Second page}
+
+The second page has the same CropBox as the first page.
+The last line of the cropped fixture is here.
+
+\end{document}
