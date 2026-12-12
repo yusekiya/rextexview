@@ -102,7 +102,7 @@ fn main() -> anyhow::Result<()> {
             let origin_block = rex::block();
             // Rex の中でビューワが動いていなければ rex split で起動する（起動したビューワが順方向をする）
             if let Some(b) = &origin_block
-                && !ipc::running(&pdf)?
+                && !ipc::running(&pdf, 1)?
             {
                 let (what, mut c) = rex::launch(&config::load()?, b, &pdf, &tex, line)?;
                 return app::wait(what, &mut c).map_err(anyhow::Error::msg);

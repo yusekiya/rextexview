@@ -277,16 +277,16 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
         Transfer::Direct => false,
         Transfer::Auto => rex.is_some(),
     };
-    let dir = if file { Some(image_dir()?) } else { None };
     let zoom = Zoom::Width(1.0);
     let (vw, vh) = view(size, cell);
     let layout = Layout::new(&doc.sizes, vw, vh, zoom, cfg.graphics.max_width);
     let (tx, rx) = mpsc::channel();
     // ソケットを作れなくても（同じ PDF のビューワが動いているなど）、ビューワとしては動く
     let server = ipc::serve(path, tx.clone(), Msg::Call);
-    // forward が続いて rex split が 2 回走ったときは、先に起動したビューワに順方向を頼んで終わる（このブロックは閉じる）
+    // forward が続いて rex split が 2 回走ったときは、先に起動したビューワに順方向を頼んで終わる（このブロックは閉じる）。
+    // 先のビューワがロックを取ってからソケットを作るまでを、1 秒まで待つ
     if let (Err(_), Some(tex), Some(line)) = (&server, o.forward_tex.clone(), o.forward_line)
-        && ipc::running(path)?
+        && ipc::running(path, 20)?
     {
         let origin_block = o.origin_block;
         let call = ipc::Call::ForwardSearch {
@@ -298,6 +298,8 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
         _ = ipc::request(path, &call); // 失敗は先のビューワのステータスに出る
         return Ok(());
     }
+    // 画像の置き場所は、先のビューワに頼んで終わるときに残らないよう、そのあとで作る
+    let dir = if file { Some(image_dir()?) } else { None };
     let msg = match &server {
         Ok(_) => Ok(String::new()),
         Err(e) => Err(format!("順方向検索を受けられません: {e:#}")),

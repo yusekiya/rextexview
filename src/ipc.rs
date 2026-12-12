@@ -1,6 +1,7 @@
 //! ソケット API: Unix ソケットの上の 1 行 1 JSON。要求は Rex の block method と同じ `{"method": ..., "args": {...}}` で、
 //! 結果のオブジェクト（失敗なら `{"error": "..."}`）を 1 行で返す。ソケットのパスは PDF の実パスから作る。
 //! mupdf の文書はスレッドをまたげないので、受けた要求は mpsc でメインループに渡し、結果を待って書き返す。
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -98,25 +99,29 @@ fn socket_name(pdf: &Path) -> anyhow::Result<String> {
     Ok(format!("{:016x}.sock", fnv1a(real.as_os_str().as_bytes())))
 }
 
-/// ソケットのサーバー。drop でソケットのファイルを消す
-pub struct Server(PathBuf);
+/// ソケットのサーバーと、動いている間持ち続けるロック。drop でソケットとロックのファイルを消す
+pub struct Server(PathBuf, #[allow(dead_code)] File); // File はロックを持つためだけに置く
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("lock"));
     }
 }
 
 /// PDF のソケットを作り、受け付けるスレッドを起こす。要求は wrap して tx に送り、返ってきた結果を書き返す。
-/// 同じ PDF のビューワがすでに動いていれば Err。前のビューワが残した古いソケットは消して作り直す
+/// 同じ PDF のビューワがすでに動いていれば（ロックを取れなければ）Err。前のビューワが残した古いソケットは消して作り直す。
+/// ロックは、ほぼ同時に起動したビューワが互いのソケットを消し合わないため（異常終了しても OS が外す）
 pub fn serve<T: Send + 'static>(
     pdf: &Path,
     tx: Sender<T>,
     wrap: fn(Call, Reply) -> T,
 ) -> anyhow::Result<Server> {
     let path = private_dir()?.join(socket_name(pdf)?);
-    if UnixStream::connect(&path).is_ok() {
-        bail!("同じ PDF のビューワがすでに動いています");
+    let lock = File::create(path.with_extension("lock"))?;
+    match lock.try_lock() {
+        Err(TryLockError::WouldBlock) => bail!("同じ PDF のビューワがすでに動いています"),
+        r => r?,
     }
     let _ = std::fs::remove_file(&path);
     let l =
@@ -128,7 +133,7 @@ pub fn serve<T: Send + 'static>(
             let _ = answer(&s, &tx, wrap);
         }
     });
-    Ok(Server(path))
+    Ok(Server(path, lock))
 }
 
 /// 1 つの接続の要求を、閉じられるまで 1 行ずつ処理する
@@ -151,9 +156,17 @@ fn answer<T>(
     Ok(())
 }
 
-/// PDF を開いているビューワが動いているか（ソケットにつながるか）。PDF がなければ Err
-pub fn running(pdf: &Path) -> anyhow::Result<bool> {
-    Ok(UnixStream::connect(base().join(socket_name(pdf)?)).is_ok())
+/// PDF を開いているビューワが動いているか（ソケットにつながるか）。つながらなければ 50 ms おきに tries 回まで試す
+/// （起動中のビューワがソケットを作るのを待つとき）。PDF がなければ Err
+pub fn running(pdf: &Path, tries: u32) -> anyhow::Result<bool> {
+    let path = base().join(socket_name(pdf)?);
+    for i in 0..tries {
+        std::thread::sleep(Duration::from_millis(50) * i.min(1)); // 2 回目からは待つ
+        if UnixStream::connect(&path).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// PDF を開いているビューワに要求を 1 つ送り、結果を返す。ビューワが動いていないか、失敗が返れば Err
