@@ -1,6 +1,6 @@
-% pdfLaTeX の article に CropBox を付けた版。全ページの CropBox を MediaBox から四辺 72 bp 内側にする。
-% SyncTeX は CropBox を知らないので、MuPDF のページ座標（CropBox 基準）と原点がずれるはず。
-% そのずれを MediaBox / CropBox から補正できるかを確かめる。
+% pdfLaTeX article with a CropBox: every page's CropBox is the MediaBox inset by 72 bp on all four sides.
+% SyncTeX does not know about the CropBox, so its origin should differ from MuPDF's page coordinates (relative to the CropBox).
+% Checks that the offset can be corrected from the MediaBox and CropBox.
 \documentclass[a4paper]{article}
 \pdfpageattr{/CropBox [72 72 523.28 769.89]}
 

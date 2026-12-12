@@ -1,6 +1,8 @@
-//! ソケット API: Unix ソケットの上の 1 行 1 JSON。要求は Rex の block method と同じ `{"method": ..., "args": {...}}` で、
-//! 結果のオブジェクト（失敗なら `{"error": "..."}`）を 1 行で返す。ソケットのパスは PDF の実パスから作る。
-//! mupdf の文書はスレッドをまたげないので、受けた要求は mpsc でメインループに渡し、結果を待って書き返す。
+//! Socket API: one JSON object per line over a Unix socket. A request has the same shape as a Rex block method,
+//! `{"method": ..., "args": {...}}`, and the reply is the result object on one line (`{"error": "..."}` on failure).
+//! The socket path is derived from the PDF's real path.
+//! A mupdf document cannot cross threads, so each request is passed to the main loop over mpsc and the
+//! connection thread waits for the result and writes it back.
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -14,20 +16,20 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// ビューワの返事を待つ時間（synctex の実行とラスタライズを含む）
+/// How long to wait for the viewer's reply (includes running synctex and rasterizing)
 const WAIT: Duration = Duration::from_secs(10);
 
 unsafe extern "C" {
-    /// libc の getuid（std がリンクしている libc を使う。クレートは足さない）
+    /// libc's getuid (from the libc that std already links; no extra crate)
     safe fn getuid() -> u32;
-    /// libc の kill。sig = 0 なら送らずに、プロセスがあるかだけを確かめる
+    /// libc's kill. With sig = 0 nothing is sent; it only checks whether the process exists
     safe fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// メインループが要求の結果（失敗なら知らせる文）を送り返す口
+/// Where the main loop sends back the result of a request (on failure, the message to show)
 pub type Reply = Sender<Result<Value, String>>;
 
-/// ソケット API のメソッド（docs/architecture.md「Socket API」）。送る側（forward / call）も同じ型で組み立てる
+/// Socket API methods (docs/architecture.md "Socket API"). The sending side (forward / call) builds requests with the same type
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "args", rename_all = "snake_case")]
 pub enum Call {
@@ -40,7 +42,7 @@ pub enum Call {
         line: u32,
         #[serde(default)]
         col: u32,
-        /// 送り手（forward を実行したエディタ）のブロック。逆方向のあとでフォーカスを戻す先にする
+        /// The sender's block (the editor that ran forward). Focus returns there after an inverse search
         origin_block: Option<String>,
     },
     Search {
@@ -51,7 +53,7 @@ pub enum Call {
     Reload {},
 }
 
-/// 要求の 1 行を Call にする（振り分け）。args は省いても null でもよい
+/// Turns one request line into a Call (dispatch). args may be omitted or null
 pub fn parse(line: &str) -> Result<Call, String> {
     let mut v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     if let Some(o) = v.as_object_mut()
@@ -62,52 +64,54 @@ pub fn parse(line: &str) -> Result<Call, String> {
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-/// FNV-1a（64 bit）。Rust のバージョンでソケットのパスが変わらないよう、DefaultHasher は使わない
+/// FNV-1a (64 bit). DefaultHasher is not used, so the socket path does not change between Rust versions
 pub fn fnv1a(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| {
         (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
-/// ソケットと、t=f で渡す PNG の置き場所 `${TMPDIR:-/tmp}/rextexview-<uid>`。使うのは check を通す dir と private_dir だけ
+/// The directory for the sockets and the PNGs passed with t=f: `${TMPDIR:-/tmp}/rextexview-<uid>`.
+/// Only dir and private_dir use it, because they run check
 fn base() -> PathBuf {
     std::env::temp_dir().join(format!("rextexview-{}", getuid()))
 }
 
-/// 置き場所（check を通ったもの。まだなければ作らない）
+/// The directory, after check (not created if it does not exist yet)
 fn dir() -> anyhow::Result<PathBuf> {
     let d = base();
     check(&d)?;
     Ok(d)
 }
 
-/// 置き場所が自分だけのディレクトリでなければ Err。ほかのユーザーのもの、ほかのユーザーから使えるもの（共有の /tmp で先に作られた場合など）、
-/// シンボリックリンク（辿らない。ほかのユーザーが先に作ったリンクで、置き場所を自分の別のディレクトリへ向けられないように）を拒む
+/// Err unless the directory is private to this user. Rejects one owned by another user, one other users can
+/// access (e.g. created first by someone else in a shared /tmp), and a symlink (not followed, so a link made
+/// first by another user cannot point the directory at another of this user's directories)
 fn check(dir: &Path) -> anyhow::Result<()> {
     let bad = |m: std::fs::Metadata| !m.is_dir() || m.uid() != getuid() || m.mode() & 0o077 != 0;
     if std::fs::symlink_metadata(dir).is_ok_and(bad) {
-        bail!("{} が自分だけのディレクトリではありません", dir.display());
+        bail!("{} is not a directory private to this user", dir.display());
     }
     Ok(())
 }
 
-/// 自分だけが使える置き場所（0700）を作って返す
+/// Creates the private directory (0700) and returns it
 pub fn private_dir() -> anyhow::Result<PathBuf> {
     let d = base();
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(&d)
-        .with_context(|| format!("{} を作れません", d.display()))?;
+        .with_context(|| format!("cannot create {}", d.display()))?;
     dir()
 }
 
-/// 強制終了した（ブロックを閉じた、Rex を再起動した）ビューワが残した画像の置き場所 `<pid>/` を消す。
-/// 消すのは、その pid のプロセスがもうない（`kill(pid, 0)` が ESRCH）ものだけ。dir は private_dir が返したもの
+/// Removes the image directories `<pid>/` left by viewers that were killed (block closed, Rex restarted).
+/// Only those whose process is gone (`kill(pid, 0)` gives ESRCH) are removed. dir is the one private_dir returned
 pub fn sweep(dir: &Path) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let pid = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok());
-        // ESRCH は macOS と Linux で 3。0 以下の pid はプロセスグループや全プロセスを指すので見ない
+        // ESRCH is 3 on macOS and Linux. pid <= 0 means a process group or all processes, so skip it
         let gone = pid.is_some_and(|p| p > 0 && kill(p, 0) != 0);
         if gone && std::io::Error::last_os_error().raw_os_error() == Some(3) {
             let _ = std::fs::remove_dir_all(e.path());
@@ -115,15 +119,15 @@ pub fn sweep(dir: &Path) {
     }
 }
 
-/// ソケットの名前 `<PDF の実パスの FNV-1a>.sock`
+/// The socket name `<FNV-1a of the PDF's real path>.sock`
 fn socket_name(pdf: &Path) -> anyhow::Result<String> {
     let real =
-        std::fs::canonicalize(pdf).with_context(|| format!("{} がありません", pdf.display()))?;
+        std::fs::canonicalize(pdf).with_context(|| format!("{} not found", pdf.display()))?;
     Ok(format!("{:016x}.sock", fnv1a(real.as_os_str().as_bytes())))
 }
 
-/// ソケットのサーバーと、動いている間持ち続けるロック。drop でソケットとロックのファイルを消す
-pub struct Server(PathBuf, #[allow(dead_code)] File); // File はロックを持つためだけに置く
+/// The socket server and the lock held while it runs. Drop removes the socket and lock files
+pub struct Server(PathBuf, #[allow(dead_code)] File); // the File is kept only to hold the lock
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -132,9 +136,11 @@ impl Drop for Server {
     }
 }
 
-/// PDF のソケットを作り、受け付けるスレッドを起こす。要求は wrap して tx に送り、返ってきた結果を書き返す。
-/// 同じ PDF のビューワがすでに動いていれば（ロックを取れなければ）Err。前のビューワが残した古いソケットは消して作り直す。
-/// ロックは、ほぼ同時に起動したビューワが互いのソケットを消し合わないため（異常終了しても OS が外す）
+/// Creates the PDF's socket and starts the thread that accepts connections. Requests are wrapped and sent to tx,
+/// and the results that come back are written to the client.
+/// Err if a viewer for the same PDF is already running (the lock cannot be taken). A stale socket left by an
+/// earlier viewer is removed and recreated. The lock keeps viewers started at almost the same time from removing
+/// each other's sockets (the OS releases it even on a crash)
 pub fn serve<T: Send + 'static>(
     pdf: &Path,
     tx: Sender<T>,
@@ -143,15 +149,15 @@ pub fn serve<T: Send + 'static>(
     let path = private_dir()?.join(socket_name(pdf)?);
     let lock = File::create(path.with_extension("lock"))?;
     match lock.try_lock() {
-        Err(TryLockError::WouldBlock) => bail!("同じ PDF のビューワがすでに動いています"),
+        Err(TryLockError::WouldBlock) => bail!("a viewer for this PDF is already running"),
         r => r?,
     }
     let _ = std::fs::remove_file(&path);
     let l =
-        UnixListener::bind(&path).with_context(|| format!("{} を作れません", path.display()))?;
+        UnixListener::bind(&path).with_context(|| format!("cannot create {}", path.display()))?;
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
-            // 何も送らない接続で止まらないように
+            // so a connection that sends nothing does not block the thread
             let _ = s.set_read_timeout(Some(WAIT));
             let _ = answer(&s, &tx, wrap);
         }
@@ -159,7 +165,7 @@ pub fn serve<T: Send + 'static>(
     Ok(Server(path, lock))
 }
 
-/// 1 つの接続の要求を、閉じられるまで 1 行ずつ処理する
+/// Handles the requests of one connection, one line at a time, until it is closed
 fn answer<T>(
     mut s: &UnixStream,
     tx: &Sender<T>,
@@ -168,10 +174,10 @@ fn answer<T>(
     for line in BufReader::new(s).lines() {
         let r = parse(&line?).and_then(|c| {
             let (rtx, rrx) = mpsc::channel();
-            // メインループが終わっていれば、返事は来ない（recv_timeout がすぐ失敗する）
+            // if the main loop has ended, no reply comes (recv_timeout fails at once)
             let _ = tx.send(wrap(c, rtx));
             rrx.recv_timeout(WAIT)
-                .unwrap_or_else(|_| Err("ビューワが応答しません".into()))
+                .unwrap_or_else(|_| Err("the viewer is not responding".into()))
         });
         let v = r.unwrap_or_else(|e| json!({ "error": e }));
         writeln!(s, "{v}")?;
@@ -179,12 +185,12 @@ fn answer<T>(
     Ok(())
 }
 
-/// PDF を開いているビューワが動いているか（ソケットにつながるか）。つながらなければ 50 ms おきに tries 回まで試す
-/// （起動中のビューワがソケットを作るのを待つとき）。PDF がなければ Err
+/// Whether a viewer for the PDF is running (its socket accepts a connection). Tries up to tries times, 50 ms apart
+/// (to wait for a starting viewer to create its socket). Err if the PDF does not exist
 pub fn running(pdf: &Path, tries: u32) -> anyhow::Result<bool> {
     let path = dir()?.join(socket_name(pdf)?);
     for i in 0..tries {
-        std::thread::sleep(Duration::from_millis(50) * i.min(1)); // 2 回目からは待つ
+        std::thread::sleep(Duration::from_millis(50) * i.min(1)); // wait from the second try on
         if UnixStream::connect(&path).is_ok() {
             return Ok(true);
         }
@@ -192,12 +198,13 @@ pub fn running(pdf: &Path, tries: u32) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// PDF を開いているビューワに要求を 1 つ送り、結果を返す。ビューワが動いていないか、失敗が返れば Err
+/// Sends one request to the viewer that has the PDF open and returns the result. Err if no viewer is running
+/// or it replies with an error
 pub fn request(pdf: &Path, call: &Call) -> anyhow::Result<Value> {
     let path = dir()?.join(socket_name(pdf)?);
     let s = UnixStream::connect(&path).with_context(|| {
         format!(
-            "{} を開いているビューワがありません（rextexview open で開いてください）",
+            "no viewer has {} open (open it with rextexview open)",
             pdf.display()
         )
     })?;
@@ -205,7 +212,7 @@ pub fn request(pdf: &Path, call: &Call) -> anyhow::Result<Value> {
     writeln!(&mut &s, "{}", serde_json::to_string(call)?)?;
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line)?;
-    let v: Value = serde_json::from_str(&line).context("ビューワの返事を読めません")?;
+    let v: Value = serde_json::from_str(&line).context("cannot read the viewer's reply")?;
     match v.get("error") {
         Some(e) => bail!("{}", e.as_str().unwrap_or_default()),
         None => Ok(v),

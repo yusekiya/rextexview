@@ -1,6 +1,7 @@
-//! `synctex view` / `synctex edit` を子プロセスで呼び、出力をパースする（SyncTeX のファイルは読まない）。
-//! 座標は SyncTeX のまま（bp、用紙 MediaBox の左上原点）。MuPDF のページ座標との変換は layout.rs。
-//! ページ番号は、ほかのモジュールと同じ 0 始まりにして渡す（SyncTeX は 1 始まり）。
+//! Runs `synctex view` / `synctex edit` as child processes and parses their output (the SyncTeX file
+//! is not read here). Coordinates stay as SyncTeX gives them (bp, origin at the top left of the
+//! MediaBox); layout.rs converts them to MuPDF page coordinates.
+//! Page numbers are passed 0-based like in the other modules (SyncTeX counts from 1).
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,16 +9,16 @@ use anyhow::Context;
 
 use crate::doc::Rect;
 
-/// `dir` は .synctex.gz のあるディレクトリ（`-d`。PDF と同じ場所なら None）
+/// `dir` is the directory of the .synctex.gz (`-d`; None when it is next to the PDF)
 fn run(mut c: Command, dir: Option<&Path>) -> anyhow::Result<String> {
     if let Some(d) = dir {
         c.arg("-d").arg(d);
     }
-    let out = c.output().context("synctex を実行できません")?;
+    let out = c.output().context("cannot run synctex")?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// PDF の SyncTeX のファイル（`<名前>.synctex.gz`）が、PDF と同じディレクトリか dir にあるか
+/// Whether the PDF's SyncTeX file (`<name>.synctex.gz`) is in the PDF's directory or in dir
 pub fn available(pdf: &Path, dir: Option<&Path>) -> bool {
     let name = Path::new(pdf.file_stem().unwrap_or_default()).with_extension("synctex.gz");
     [pdf.parent(), dir]
@@ -26,7 +27,7 @@ pub fn available(pdf: &Path, dir: Option<&Path>) -> bool {
         .any(|d| d.join(&name).exists())
 }
 
-/// 順方向: .tex の line 行（col 列）の結果を、出力の順に (ページ, 矩形, x) で返す（parse_view）
+/// Forward search: the results for line `line` (column `col`) of the .tex, as (page, rect, x) in output order (parse_view)
 pub fn view(
     tex: &str,
     line: u32,
@@ -40,7 +41,7 @@ pub fn view(
     Ok(parse_view(&run(c, dir)?))
 }
 
-/// 逆方向: ページ page の (x, y)（SyncTeX の座標）にある .tex のファイルと行
+/// Inverse search: the .tex file and line at (x, y) (SyncTeX coordinates) on page `page`
 pub fn edit(
     page: usize,
     x: f32,
@@ -54,11 +55,12 @@ pub fn edit(
         "-o",
         &format!("{}:{x}:{y}:{}", page + 1, pdf.display()),
     ]);
-    parse_edit(&run(c, dir)?).context("SyncTeX の結果がありません")
+    parse_edit(&run(c, dir)?).context("no SyncTeX result")
 }
 
-/// `synctex view` の出力の各結果を (Page − 1, 出力行の箱 [h, v − H, h + W, v], x) にする。v はベースライン、
-/// x はその出力行の中でのソースの行の最初の記録の位置。結果の欄は Page x y h v W H の順に並ぶので、H で 1 つの結果を閉じる
+/// Turns each result of `synctex view` into (Page − 1, box of the output line [h, v − H, h + W, v], x). v is the baseline,
+/// x is the first recorded position of the source line within that output line. The fields of a result come in the order
+/// Page x y h v W H, so H closes a result
 pub fn parse_view(out: &str) -> Vec<(usize, Rect, f32)> {
     let mut res = Vec::new();
     let (mut page, mut x, mut h, mut v, mut w) = (0, 0.0, 0.0, 0.0, 0.0);
@@ -77,18 +79,19 @@ pub fn parse_view(out: &str) -> Vec<(usize, Rect, f32)> {
     res
 }
 
-/// `synctex edit` の出力の Input と Line。Input に入る `/./` は除く
+/// Input and Line from the output of `synctex edit`. The `/./` that appears in Input is removed
 pub fn parse_edit(out: &str) -> Option<(PathBuf, u32)> {
     let get = |k: &str| out.lines().find_map(|l| l.strip_prefix(k));
     let file = Path::new(get("Input:")?).components().collect();
     Some((file, get("Line:")?.trim().parse().ok()?))
 }
 
-/// 順方向の結果を選ぶ（docs/synctex.md）。幅か高さが 0 の結果と、高さがそのページの高さ page_h(ページ) の半分を
-/// 超える結果（ページの境目の行に混ざる、前のページの本文全体などの箱）を除き、残りのうち最後のページの結果を使う。
-/// 残りがなければ最初の結果のページの結果を使う。結果がなければ None。
-/// (ページ, 上から順に重複を除いた矩形, 一番上の矩形の x) を返す。x は、一番上の矩形と同じ結果のうち、矩形の中にある
-/// 一番小さい x（ソースの行がその出力行で始まる位置）。なければ矩形の左端
+/// Picks among forward search results (docs/synctex.md). Drops results with zero width or height, and results taller than
+/// half the page height page_h(page) (boxes such as the whole body of the previous page, which show up for lines at a page
+/// break), then uses the results on the last page among the rest. If none remain, uses the results on the page of the first
+/// result. None if there are no results.
+/// Returns (page, rects from top to bottom without duplicates, x of the top rect). x is the smallest x inside the top rect
+/// among the results with that rect (where the source line starts in that output line); the rect's left edge if there is none
 pub fn pick(
     all: &[(usize, Rect, f32)],
     page_h: impl Fn(usize) -> f32,
@@ -117,7 +120,7 @@ pub fn pick(
 mod tests {
     use super::*;
 
-    // tests/fixtures/ja.pdf の ja-body.tex 14 行目（2 行にまたがるソース行。終わりの行が先に返る）
+    // Line 14 of ja-body.tex in tests/fixtures/ja.pdf (a source line spanning two output lines; the last one comes first)
     const VIEW: &str = "This is SyncTeX command line utility, version 1.5
 SyncTeX result begin
 Output:ja.pdf
@@ -164,7 +167,7 @@ SyncTeX result end
         Rect::new(70.0, y0, 520.0, y1)
     }
 
-    /// x を 100 とする結果
+    /// A result with x = 100
     fn b(page: usize, y0: f32, y1: f32) -> (usize, Rect, f32) {
         (page, r(y0, y1), 100.0)
     }
@@ -173,20 +176,20 @@ SyncTeX result end
     fn pick_sorts_and_dedups_lines_of_the_last_page() {
         let h = |_| 800.0;
         let rects = |all: &[(usize, Rect, f32)]| pick(all, h).map(|(p, rs, _)| (p, rs));
-        // 2 行目、1 行目、2 行目（重複）の順に返っても、上から 1 行目・2 行目
+        // Returned as line 2, line 1, line 2 (duplicate), the result is line 1 then line 2 from the top
         let all = [b(2, 330.0, 345.0), b(2, 318.0, 328.0), b(2, 330.0, 345.0)];
         assert_eq!(
             rects(&all),
             Some((2, vec![r(318.0, 328.0), r(330.0, 345.0)]))
         );
-        // 前のページの箱（ページ番号の 0 幅、本文全体の大きな箱）が先に混ざっても、後ろのページを選ぶ
+        // Boxes of the previous page (zero-width page number, a large box of the whole body) come first, yet the later page wins
         let mixed = [
             (1, Rect::new(300.0, 760.0, 300.0, 775.0), 300.0),
             b(1, 80.0, 700.0),
             b(2, 100.0, 110.0),
         ];
         assert_eq!(rects(&mixed), Some((2, vec![r(100.0, 110.0)])));
-        // 残りがなければ、最初の結果のページの矩形
+        // If none remain, the rects on the page of the first result
         let none = [
             b(3, 0.0, 700.0),
             (3, Rect::new(10.0, 10.0, 10.0, 20.0), 10.0),
@@ -198,17 +201,17 @@ SyncTeX result end
     #[test]
     fn pick_returns_x_of_the_top_line() {
         let x = |all: &[(usize, Rect, f32)]| pick(all, |_| 800.0).map(|p| p.2);
-        // 下の行が先に返っても、一番上の行（318〜328）の x
+        // Even if the lower line comes first, x of the top line (318 to 328)
         let all = [(2, r(330.0, 345.0), 200.0), (2, r(318.0, 328.0), 100.0)];
         assert_eq!(x(&all), Some(100.0));
-        // 同じ行が x 違いで返れば、行の中で一番左。行の外の x（600）は使わない
+        // The same line with different x values gives the leftmost inside the line; x outside the line (600) is not used
         let dup = [
             b(2, 318.0, 328.0),
             (2, r(318.0, 328.0), 90.0),
             (2, r(318.0, 328.0), 600.0),
         ];
         assert_eq!(x(&dup), Some(90.0));
-        // 行の中に x がなければ行の左端（70）
+        // With no x inside the line, the line's left edge (70)
         assert_eq!(x(&[(2, r(318.0, 328.0), 600.0)]), Some(70.0));
     }
 

@@ -1,4 +1,4 @@
-//! rextexview: Rex のターミナルブロックで動く、LaTeX 執筆用の PDF ビューワ。
+//! rextexview: a PDF viewer for writing LaTeX, built to run in a terminal block of Rex.
 mod app;
 mod config;
 mod doc;
@@ -18,62 +18,62 @@ use serde_json::json;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Rex のターミナルブロックで動く、LaTeX 執筆用の PDF ビューワ"
+    about = "A PDF viewer for writing LaTeX, built to run in a terminal block of Rex"
 )]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
 }
 
-/// `open` の引数
+/// Arguments of `open`
 #[derive(Args)]
 pub struct OpenArgs {
-    /// 表示する PDF
+    /// PDF to show
     pub pdf: PathBuf,
-    /// 最初に表示するページ（1 始まり）
+    /// First page to show (1-based)
     #[arg(long, default_value_t = 1)]
     pub page: usize,
-    /// .synctex.gz のあるディレクトリ（PDF と別の場所にあるとき。synctex の -d）
+    /// Directory of the .synctex.gz, when it is not next to the PDF (synctex -d)
     #[arg(long)]
     pub synctex_dir: Option<PathBuf>,
-    /// 逆方向のあとでフォーカスを戻す Rex のブロック（forward が rex split で起動するときに渡す）
+    /// Rex block to focus again after inverse search (passed when forward starts the viewer with rex split)
     #[arg(long)]
     pub origin_block: Option<String>,
-    /// 起動した直後に順方向をする .tex（絶対パス。forward が rex split で起動するときに渡す）
+    /// .tex to forward search right after start (absolute path; passed when forward starts the viewer with rex split)
     #[arg(long, requires = "forward_line")]
     pub forward_tex: Option<String>,
-    /// 起動した直後に順方向をする .tex の行
+    /// Line of the .tex to forward search right after start
     #[arg(long, requires = "forward_tex")]
     pub forward_line: Option<u32>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// PDF を開いて表示する
+    /// Open a PDF and show it
     Open(OpenArgs),
-    /// PDF を開いているビューワで、.tex の行にあたる位置に丸を出す（順方向 SyncTeX）。
-    /// Rex の中でビューワが動いていなければ、rex split で起動する
+    /// Show a dot at the position of a .tex line in the viewer that has the PDF open (forward search).
+    /// If no viewer is running inside Rex, start one with rex split
     Forward {
-        /// ビューワが開いている PDF
+        /// PDF the viewer has open
         pdf: PathBuf,
-        /// .tex の行（1 始まり）
+        /// Line of the .tex (1-based)
         #[arg(long)]
         line: u32,
-        /// .tex のファイル
+        /// The .tex file
         #[arg(long)]
         tex: PathBuf,
-        /// .tex の列
+        /// Column of the .tex
         #[arg(long, default_value_t = 0)]
         col: u32,
     },
-    /// PDF を開いているビューワのソケット API を呼び、結果の JSON を出す
+    /// Call the socket API of the viewer that has the PDF open and print the resulting JSON
     Call {
         /// info / goto_page / forward_search / search / reload
         method: String,
-        /// ビューワが開いている PDF
+        /// PDF the viewer has open
         #[arg(long)]
         pdf: PathBuf,
-        /// 引数（JSON のオブジェクト。例: '{"page": 3}'）
+        /// Arguments (a JSON object, e.g. '{"page": 3}')
         #[arg(default_value = "{}")]
         args: String,
     },
@@ -82,11 +82,11 @@ enum Cmd {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::Open(o) => {
-            // rex split で起動したビューワは、終わるとブロックが閉じるので、起動の失敗を Enter まで見せる
+            // A viewer started with rex split closes its block when it exits, so keep a startup error on screen until Enter
             let launched = o.forward_tex.is_some();
             let r = config::load().and_then(|c| app::run(c, o));
             if let Some(e) = r.as_ref().err().filter(|_| launched) {
-                eprintln!("Error: {e:#}（Enter で閉じます）");
+                eprintln!("Error: {e:#} (press Enter to close)");
                 _ = std::io::stdin().read_line(&mut String::new());
             }
             r
@@ -97,10 +97,10 @@ fn main() -> anyhow::Result<()> {
             tex,
             col,
         } => {
-            // ビューワとは作業ディレクトリが違うことがあるので、絶対パスにして渡す
+            // The viewer may have a different working directory, so pass an absolute path
             let tex = std::path::absolute(&tex)?.to_string_lossy().into_owned();
             let origin_block = rex::block();
-            // Rex の中でビューワが動いていなければ rex split で起動する（起動したビューワが順方向をする）
+            // If no viewer is running inside Rex, start one with rex split (the new viewer does the forward search)
             if let Some(b) = &origin_block
                 && !ipc::running(&pdf, 1)?
             {
@@ -116,8 +116,8 @@ fn main() -> anyhow::Result<()> {
             ipc::request(&pdf, &call).map(drop)
         }
         Cmd::Call { method, pdf, args } => {
-            let args: serde_json::Value = serde_json::from_str(&args)
-                .context("引数は JSON のオブジェクトで渡してください")?;
+            let args: serde_json::Value =
+                serde_json::from_str(&args).context("pass the arguments as a JSON object")?;
             let call = ipc::parse(&json!({ "method": method, "args": args }).to_string())
                 .map_err(anyhow::Error::msg)?;
             println!("{}", ipc::request(&pdf, &call)?);

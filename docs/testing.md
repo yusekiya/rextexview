@@ -107,7 +107,7 @@ cargo fetch --locked
 python3 -I scripts/check-deps.py
 ```
 
-The script exits with status 0 and ends with `問題 0 件` ("0 problems") when it finds nothing. It checks
+The script exits with status 0 and ends with `0 problems` when it finds nothing. It checks
 that every package comes from crates.io with a checksum, that the checksums match the crates.io index
 and are not yanked, that the cached `.crate` files and unpacked sources match `Cargo.lock`, and that no
 RustSec advisory applies. It needs network access to `index.crates.io` and `github.com`.
