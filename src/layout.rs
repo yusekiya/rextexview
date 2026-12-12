@@ -268,6 +268,16 @@ pub fn to_synctex(x: f32, y: f32, m: &Matrix) -> (f32, f32) {
     m.invert().map_or((x, y), |i| i.transform_xy(x, y))
 }
 
+/// 順方向の丸を描く正方形（座標は line と同じ）。中心は行の箱 line の、横が x、縦が中央。
+/// 直径は箱の高さの 1.5 倍（大きな箱で丸が大きくなりすぎないよう、高さは 6〜20 に収める）
+pub fn dot(line: Rect, x: f32) -> Rect {
+    let (y, r) = (
+        (line.y0 + line.y1) / 2.0,
+        0.75 * line.height().clamp(6.0, 20.0),
+    );
+    Rect::new(x - r, y - r, x + r, y + r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +306,16 @@ mod tests {
         let z = Layout::new(&[A4], 1000, 800, Zoom::Width(1.5), 2000);
         let (_, x, _) = z.point(0, 250, 0, 0).unwrap();
         assert!((x - 500.0 / z.scale).abs() < 0.01);
+    }
+
+    #[test]
+    fn dot_sits_on_the_line_at_x() {
+        let line = Rect::new(70.0, 318.0, 520.0, 328.0);
+        // x = 100、縦の中央 323 に、直径 10 × 1.5 = 15
+        assert_eq!(dot(line, 100.0), Rect::new(92.5, 315.5, 107.5, 330.5));
+        // 大きな箱でも直径は 20 × 1.5 = 30 まで
+        let big = Rect::new(70.0, 0.0, 520.0, 700.0);
+        assert_eq!(dot(big, 100.0), Rect::new(85.0, 335.0, 115.0, 365.0));
     }
 
     #[test]

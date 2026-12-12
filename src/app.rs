@@ -10,7 +10,7 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use crate::config::{Config, Transfer};
-use crate::doc::{self, Doc, Hit, Rect, Tint};
+use crate::doc::{self, Doc, Hit, Mark, Rect};
 use crate::ipc::{self, Call};
 use crate::layout::{self, Anchor, Layout, Zoom};
 use crate::term::{self, Event, Size};
@@ -203,7 +203,7 @@ struct Search {
 /// 強調が変わったページだけが古くなり、エントリは残るので、端末の画像を追える。(w, h) は PNG の画素数
 struct Img {
     epoch: u32,
-    marks: Vec<(Rect, Tint)>,
+    marks: Vec<(Rect, Mark)>,
     w: u32,
     h: u32,
 }
@@ -230,8 +230,8 @@ struct App {
     keys: Keys,
     jumps: Jumps,
     search: Search,
-    /// 順方向 SyncTeX で強調している (ページ, 矩形, 消す時刻)
-    sync: Option<(usize, Vec<Rect>, Instant)>,
+    /// 順方向 SyncTeX で出している丸 (ページ, 丸を描く正方形, 消す時刻)
+    sync: Option<(usize, Rect, Instant)>,
     /// .synctex.gz のあるディレクトリ（`open --synctex-dir`）
     synctex_dir: Option<PathBuf>,
     /// 検索語の入力中なら Some（後方か, 打った文字）
@@ -668,8 +668,8 @@ impl App {
         self.pan = pan;
     }
 
-    /// ページ p に描く強調（矩形, 色）。検索の一致を淡く、いまの一致を濃く。順方向 SyncTeX の行
-    fn marks(&self, p: usize) -> Vec<(Rect, Tint)> {
+    /// ページ p に描く強調。検索の一致を淡く、いまの一致を濃く。順方向 SyncTeX の丸
+    fn marks(&self, p: usize) -> Vec<(Rect, Mark)> {
         let s = &self.search;
         let i0 = s.hits.partition_point(|h| h.page < p);
         let i1 = s.hits.partition_point(|h| h.page <= p);
@@ -678,11 +678,11 @@ impl App {
         (i0..i1)
             .filter(|_| !s.hidden) // Esc で隠しているときは描かない
             .flat_map(|i| s.hits[i].rects.iter().map(move |&r| (r, tint(i))))
-            .chain(sync.flat_map(|f| f.1.iter().map(|&r| (r, doc::SYNC))))
+            .chain(sync.map(|f| (f.1, Mark::Dot)))
             .collect()
     }
 
-    /// 順方向 SyncTeX: .tex の line 行にあたる矩形を FLASH の間だけ強調し、見えていなければスクロールする
+    /// 順方向 SyncTeX: .tex の line 行の位置に FLASH の間だけ丸を出し、見えていなければスクロールする
     fn forward(&mut self, tex: &str, line: u32, col: u32) -> anyhow::Result<Value> {
         // コンパイルの直後は、ファイルの監視が落ち着くのを待たずに新しい PDF を読む（SyncTeX はもう新しい PDF の位置を返す）
         if doc::stamp(&self.path) != self.doc.stamp {
@@ -690,18 +690,20 @@ impl App {
         }
         let all = synctex::view(tex, line, col, &self.path, self.synctex_dir.as_deref())?;
         let sizes = &self.doc.sizes;
-        let (page, rects) = synctex::pick(&all, |p| sizes.get(p).map_or(0.0, |s| s.1))
-            .filter(|(p, _)| *p < sizes.len())
+        let (page, rects, x) = synctex::pick(&all, |p| sizes.get(p).map_or(0.0, |s| s.1))
+            .filter(|(p, ..)| *p < sizes.len())
             .with_context(|| format!("SyncTeX の結果がありません: {tex}:{line}"))?;
         let m = self.doc.synctex_matrix(page);
-        let rects: Vec<Rect> = rects
+        let dot = layout::from_synctex(layout::dot(rects[0], x), &m);
+        let boxes: Vec<[f32; 4]> = rects
             .into_iter()
             .map(|r| layout::from_synctex(r, &m))
+            .map(|r| [r.x0, r.y0, r.x1, r.y1])
             .collect();
-        self.reveal(page, &rects.iter().fold(rects[0], |a, r| a.union(r)));
-        let boxes: Vec<[f32; 4]> = rects.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect();
-        self.sync = Some((page, rects, Instant::now() + FLASH));
-        Ok(json!({ "page": page + 1, "rects": boxes }))
+        self.reveal(page, &dot);
+        self.sync = Some((page, dot, Instant::now() + FLASH));
+        let point = [(dot.x0 + dot.x1) / 2.0, (dot.y0 + dot.y1) / 2.0];
+        Ok(json!({ "page": page + 1, "point": point, "rects": boxes }))
     }
 
     /// 逆方向 SyncTeX: (ページ, x, y)（pt）にある .tex の行を、inverse.command でエディタに開かせる。None はページの外

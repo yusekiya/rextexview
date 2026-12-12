@@ -26,14 +26,14 @@ pub fn available(pdf: &Path, dir: Option<&Path>) -> bool {
         .any(|d| d.join(&name).exists())
 }
 
-/// 順方向: .tex の line 行（col 列）の結果を、出力の順に (ページ, 矩形) で返す
+/// 順方向: .tex の line 行（col 列）の結果を、出力の順に (ページ, 矩形, x) で返す（parse_view）
 pub fn view(
     tex: &str,
     line: u32,
     col: u32,
     pdf: &Path,
     dir: Option<&Path>,
-) -> anyhow::Result<Vec<(usize, Rect)>> {
+) -> anyhow::Result<Vec<(usize, Rect, f32)>> {
     let mut c = Command::new("synctex");
     c.args(["view", "-i", &format!("{line}:{col}:{tex}"), "-o"])
         .arg(pdf);
@@ -57,19 +57,20 @@ pub fn edit(
     parse_edit(&run(c, dir)?).context("SyncTeX の結果がありません")
 }
 
-/// `synctex view` の出力の各結果を (Page − 1, [h, v − H, h + W, v]) にする。v はベースライン。
-/// 結果の欄は Page x y h v W H の順に並ぶので、H で 1 つの結果を閉じる
-pub fn parse_view(out: &str) -> Vec<(usize, Rect)> {
+/// `synctex view` の出力の各結果を (Page − 1, 出力行の箱 [h, v − H, h + W, v], x) にする。v はベースライン、
+/// x はその出力行の中でのソースの行の最初の記録の位置。結果の欄は Page x y h v W H の順に並ぶので、H で 1 つの結果を閉じる
+pub fn parse_view(out: &str) -> Vec<(usize, Rect, f32)> {
     let mut res = Vec::new();
-    let (mut page, mut h, mut v, mut w) = (0, 0.0, 0.0, 0.0);
+    let (mut page, mut x, mut h, mut v, mut w) = (0, 0.0, 0.0, 0.0, 0.0);
     for (k, val) in out.lines().filter_map(|l| l.split_once(':')) {
         let f = val.trim().parse::<f32>().unwrap_or(0.0);
         match k {
             "Page" => page = (f as usize).saturating_sub(1),
+            "x" => x = f,
             "h" => h = f,
             "v" => v = f,
             "W" => w = f,
-            "H" => res.push((page, Rect::new(h, v - f, h + w, v))),
+            "H" => res.push((page, Rect::new(h, v - f, h + w, v), x)),
             _ => {}
         }
     }
@@ -83,11 +84,16 @@ pub fn parse_edit(out: &str) -> Option<(PathBuf, u32)> {
     Some((file, get("Line:")?.trim().parse().ok()?))
 }
 
-/// 強調する矩形を選ぶ（NOTES.md の検証 7）。幅か高さが 0 の結果と、高さがそのページの高さ page_h(ページ) の半分を
-/// 超える結果（ページの境目の行に混ざる、前のページの本文全体などの箱）を除き、残りのうち最後のページの矩形を、
-/// 上から順に重複を除いて返す。残りがなければ最初の結果のページの矩形を返す。結果がなければ None
-pub fn pick(all: &[(usize, Rect)], page_h: impl Fn(usize) -> f32) -> Option<(usize, Vec<Rect>)> {
-    let ok = |&(p, r): &(usize, Rect)| !r.is_empty() && r.height() <= page_h(p) / 2.0;
+/// 順方向の結果を選ぶ（NOTES.md の検証 7）。幅か高さが 0 の結果と、高さがそのページの高さ page_h(ページ) の半分を
+/// 超える結果（ページの境目の行に混ざる、前のページの本文全体などの箱）を除き、残りのうち最後のページの結果を使う。
+/// 残りがなければ最初の結果のページの結果を使う。結果がなければ None。
+/// (ページ, 上から順に重複を除いた矩形, 一番上の矩形の x) を返す。x は、一番上の矩形と同じ結果のうち、矩形の中にある
+/// 一番小さい x（ソースの行がその出力行で始まる位置）。なければ矩形の左端
+pub fn pick(
+    all: &[(usize, Rect, f32)],
+    page_h: impl Fn(usize) -> f32,
+) -> Option<(usize, Vec<Rect>, f32)> {
+    let ok = |&(p, r, _): &(usize, Rect, f32)| !r.is_empty() && r.height() <= page_h(p) / 2.0;
     let best = all.iter().filter(|b| ok(b)).map(|b| b.0).max();
     let page = best.or(all.first().map(|b| b.0))?;
     let mut rs: Vec<Rect> = all
@@ -97,7 +103,14 @@ pub fn pick(all: &[(usize, Rect)], page_h: impl Fn(usize) -> f32) -> Option<(usi
         .collect();
     rs.sort_by(|a, b| a.y1.total_cmp(&b.y1).then(a.x0.total_cmp(&b.x0)));
     rs.dedup();
-    Some((page, rs))
+    let top = rs[0];
+    let x = (all
+        .iter()
+        .filter(|b| b.0 == page && b.1 == top)
+        .map(|b| b.2))
+    .filter(|x| (top.x0..=top.x1).contains(x))
+    .min_by(f32::total_cmp);
+    Some((page, rs, x.unwrap_or(top.x0)))
 }
 
 #[cfg(test)]
@@ -141,6 +154,7 @@ SyncTeX result end
         assert_eq!(r[0].0, 0); // Page:1
         let b = r[0].1;
         let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(near(r[0].2, 95.703) && near(r[1].2, 470.996));
         assert!(near(b.x0, 71.937) && near(b.y1, 344.992));
         assert!(near(b.x1, 71.937 + 451.402) && near(b.y0, 344.992 - 10.044));
         assert!(parse_view("SyncTeX result begin\nSyncTeX result end\n").is_empty());
@@ -150,30 +164,52 @@ SyncTeX result end
         Rect::new(70.0, y0, 520.0, y1)
     }
 
+    /// x を 100 とする結果
+    fn b(page: usize, y0: f32, y1: f32) -> (usize, Rect, f32) {
+        (page, r(y0, y1), 100.0)
+    }
+
     #[test]
     fn pick_sorts_and_dedups_lines_of_the_last_page() {
         let h = |_| 800.0;
+        let rects = |all: &[(usize, Rect, f32)]| pick(all, h).map(|(p, rs, _)| (p, rs));
         // 2 行目、1 行目、2 行目（重複）の順に返っても、上から 1 行目・2 行目
-        let all = [
-            (2, r(330.0, 345.0)),
-            (2, r(318.0, 328.0)),
-            (2, r(330.0, 345.0)),
-        ];
+        let all = [b(2, 330.0, 345.0), b(2, 318.0, 328.0), b(2, 330.0, 345.0)];
         assert_eq!(
-            pick(&all, h),
+            rects(&all),
             Some((2, vec![r(318.0, 328.0), r(330.0, 345.0)]))
         );
         // 前のページの箱（ページ番号の 0 幅、本文全体の大きな箱）が先に混ざっても、後ろのページを選ぶ
         let mixed = [
-            (1, Rect::new(300.0, 760.0, 300.0, 775.0)),
-            (1, r(80.0, 700.0)),
-            (2, r(100.0, 110.0)),
+            (1, Rect::new(300.0, 760.0, 300.0, 775.0), 300.0),
+            b(1, 80.0, 700.0),
+            b(2, 100.0, 110.0),
         ];
-        assert_eq!(pick(&mixed, h), Some((2, vec![r(100.0, 110.0)])));
+        assert_eq!(rects(&mixed), Some((2, vec![r(100.0, 110.0)])));
         // 残りがなければ、最初の結果のページの矩形
-        let none = [(3, r(0.0, 700.0)), (3, Rect::new(10.0, 10.0, 10.0, 20.0))];
-        assert_eq!(pick(&none, h).map(|p| p.0), Some(3));
+        let none = [
+            b(3, 0.0, 700.0),
+            (3, Rect::new(10.0, 10.0, 10.0, 20.0), 10.0),
+        ];
+        assert_eq!(rects(&none).map(|p| p.0), Some(3));
         assert_eq!(pick(&[], h), None);
+    }
+
+    #[test]
+    fn pick_returns_x_of_the_top_line() {
+        let x = |all: &[(usize, Rect, f32)]| pick(all, |_| 800.0).map(|p| p.2);
+        // 下の行が先に返っても、一番上の行（318〜328）の x
+        let all = [(2, r(330.0, 345.0), 200.0), (2, r(318.0, 328.0), 100.0)];
+        assert_eq!(x(&all), Some(100.0));
+        // 同じ行が x 違いで返れば、行の中で一番左。行の外の x（600）は使わない
+        let dup = [
+            b(2, 318.0, 328.0),
+            (2, r(318.0, 328.0), 90.0),
+            (2, r(318.0, 328.0), 600.0),
+        ];
+        assert_eq!(x(&dup), Some(90.0));
+        // 行の中に x がなければ行の左端（70）
+        assert_eq!(x(&[(2, r(318.0, 328.0), 600.0)]), Some(70.0));
     }
 
     #[test]

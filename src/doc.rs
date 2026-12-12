@@ -1,4 +1,4 @@
-//! MuPDF: 文書を開く、ページの大きさ、PNG へのラスタライズ（強調矩形と色反転）、テキスト検索、SyncTeX の座標の行列。
+//! MuPDF: 文書を開く、ページの大きさ、PNG へのラスタライズ（強調矩形、順方向の丸、色反転）、テキスト検索、SyncTeX の座標の行列。
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -11,12 +11,20 @@ use crate::layout;
 
 pub use mupdf::Rect;
 
-/// 強調の色。地の色に掛ける（乗算）ので、白地はこの色に、黒い文字は黒のままになる。ダークモードでは反転して、補色の地に白い文字になる
-pub type Tint = [u8; 3];
-/// 検索の一致（淡い黄。反転すると紺）、いまの一致（濃い橙。反転すると青）、順方向 SyncTeX の行（淡い青。反転すると茶）
-pub const HIT: Tint = [255, 240, 120];
-pub const CUR: Tint = [255, 140, 0];
-pub const SYNC: Tint = [180, 215, 255];
+/// 矩形（pt）に描く強調。
+/// Tint はその色を画素に掛ける（乗算）ので、白地はこの色に、黒い文字は黒のままになる。ダークモードでは反転して、補色の地に白い文字になる。
+/// Dot は矩形に内接する半透明の赤い丸（順方向 SyncTeX）。色の反転のあとに描くので、ダークモードでも赤
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark {
+    Tint([u8; 3]),
+    Dot,
+}
+/// 検索の一致（淡い黄。反転すると紺）、いまの一致（濃い橙。反転すると青）
+pub const HIT: Mark = Mark::Tint([255, 240, 120]);
+pub const CUR: Mark = Mark::Tint([255, 140, 0]);
+/// 丸の色と不透明度
+const DOT_RGB: [u8; 3] = [255, 0, 0];
+const DOT_ALPHA: f32 = 0.5;
 
 pub struct Doc {
     doc: PdfDocument,
@@ -74,14 +82,13 @@ impl Doc {
         Ok(Doc { doc, sizes, stamp })
     }
 
-    /// 倍率 `scale`（px / pt）でラスタライズし、PNG にする。`marks` の矩形（pt）を強調し（true は濃い色）、
-    /// `dark` なら色を反転する。
+    /// 倍率 `scale`（px / pt）でラスタライズし、PNG にする。`marks` の矩形（pt）を強調し、`dark` なら色を反転する
     pub fn render(
         &self,
         page: usize,
         scale: f32,
         dark: bool,
-        marks: &[(Rect, Tint)],
+        marks: &[(Rect, Mark)],
     ) -> anyhow::Result<Png> {
         let m = Matrix::new_scale(scale, scale);
         let mut pix = self.doc.load_page(page as i32)?.to_pixmap(
@@ -90,11 +97,16 @@ impl Doc {
             false,
             true,
         )?;
-        for &(r, c) in marks {
-            tint(&mut pix, r, &m, c);
+        for &(r, k) in marks {
+            if let Mark::Tint(c) = k {
+                tint(&mut pix, r, &m, c);
+            }
         }
         if dark {
             pix.invert()?;
+        }
+        for &(r, _) in marks.iter().filter(|k| k.1 == Mark::Dot) {
+            dot(&mut pix, r, &m);
         }
         let mut data = Vec::new();
         pix.write_to(&mut data, ImageFormat::PNG)?;
@@ -135,21 +147,38 @@ impl Doc {
     }
 }
 
-/// 矩形 r（pt）にかかる画素（ラスタライズと同じ行列 m で写す）に色を掛ける
-fn tint(pix: &mut Pixmap, r: Rect, m: &Matrix, rgb: [u8; 3]) {
-    let b = IRect::from(r.transform(m)).intersect(&pix.rect());
-    if b.is_empty() {
-        return;
-    }
+/// 矩形 q（画素）にかかる画素ごとに、f(画素の中心の x, y, 画素の色) を呼ぶ
+fn paint(pix: &mut Pixmap, q: Rect, mut f: impl FnMut(f32, f32, &mut [u8])) {
+    let b = IRect::from(q).intersect(&pix.rect());
     let (n, stride) = (usize::from(pix.n()), pix.stride() as usize);
     let (ox, oy) = pix.origin();
-    let (x0, x1) = ((b.x0 - ox) as usize * n, (b.x1 - ox) as usize * n);
     let s = pix.samples_mut();
-    for y in (b.y0 - oy) as usize..(b.y1 - oy) as usize {
-        for px in s[y * stride + x0..y * stride + x1].chunks_exact_mut(n) {
-            for (c, k) in px.iter_mut().zip(rgb) {
-                *c = (u16::from(*c) * u16::from(k) / 255) as u8;
-            }
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = (y - oy) as usize * stride + (x - ox) as usize * n;
+            f(x as f32 + 0.5, y as f32 + 0.5, &mut s[i..i + n]);
         }
     }
+}
+
+/// 矩形 r（pt。ラスタライズと同じ行列 m で写す）の画素に色を掛ける
+fn tint(pix: &mut Pixmap, r: Rect, m: &Matrix, rgb: [u8; 3]) {
+    paint(pix, r.transform(m), |_, _, px| {
+        for (c, k) in px.iter_mut().zip(rgb) {
+            *c = (u16::from(*c) * u16::from(k) / 255) as u8;
+        }
+    });
+}
+
+/// 矩形 r に内接する丸を、半透明の赤で描く。縁は 1 画素ぶんぼかす
+fn dot(pix: &mut Pixmap, r: Rect, m: &Matrix) {
+    let q = r.transform(m);
+    let (cx, cy) = ((q.x0 + q.x1) / 2.0, (q.y0 + q.y1) / 2.0);
+    let rad = q.width().min(q.height()) / 2.0;
+    paint(pix, q, |x, y, px| {
+        let a = DOT_ALPHA * (rad + 0.5 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0);
+        for (c, k) in px.iter_mut().zip(DOT_RGB) {
+            *c = (f32::from(*c) * (1.0 - a) + f32::from(k) * a) as u8;
+        }
+    });
 }
