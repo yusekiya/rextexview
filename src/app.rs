@@ -29,6 +29,8 @@ const MAX_RESEND: u32 = 10;
 const FILES: usize = 16;
 /// 順方向 SyncTeX の強調を出しておく時間
 const FLASH: Duration = Duration::from_secs(2);
+/// ダブルクリックの 2 回の押す間の上限
+const DOUBLE: Duration = Duration::from_millis(500);
 
 enum Msg {
     Input(Event),
@@ -66,6 +68,8 @@ pub enum Action {
     Unmark,
     /// 逆方向 SyncTeX（`gs` / Enter）
     Inverse,
+    /// 選択した文章をコピーして、選択を消す
+    Yank,
     Quit,
 }
 
@@ -126,6 +130,7 @@ impl Keys {
             '\t' => Action::Forward(n as usize), // Ctrl-i
             '\x0c' => Action::Redraw,            // Ctrl-l
             '\r' => Action::Inverse,
+            'y' => Action::Yank,
             'q' | '\x03' => Action::Quit, // Ctrl-c
             '\x1b' if count.is_none() => Action::Unmark,
             _ => return None, // 入力途中の Esc など。待ちを捨てる
@@ -136,6 +141,21 @@ impl Keys {
     pub fn pending(&self) -> String {
         let n = self.count.map(|n| n.to_string()).unwrap_or_default();
         format!("{n}{}", if self.g { "g" } else { "" })
+    }
+}
+
+/// ダブルクリックの判定。前に左ボタンを押した時刻と位置を覚える
+#[derive(Default)]
+pub struct Clicks(Option<(Instant, u32, u32)>);
+
+impl Clicks {
+    /// 時刻 t に (x, y) で押した。前に押してから DOUBLE 以内で、縦横とも near 画素以内ならダブルクリック（3 回目は 1 回目から数え直す）
+    pub fn press(&mut self, t: Instant, x: u32, y: u32, near: u32) -> bool {
+        let double = self.0.is_some_and(|(t0, x0, y0)| {
+            t.duration_since(t0) <= DOUBLE && x.abs_diff(x0) <= near && y.abs_diff(y0) <= near
+        });
+        self.0 = (!double).then_some((t, x, y));
+        double
     }
 }
 
@@ -200,6 +220,16 @@ struct Search {
     hidden: bool,
 }
 
+/// 文章の選択。ドラッグを始めたページの文字と押した点（pt）、選んだ出力行ごとの (矩形, 文字)。何も選ばずに離したら捨てる
+struct Sel {
+    page: usize,
+    text: doc::Text,
+    from: (f32, f32),
+    lines: Vec<(Rect, String)>,
+    /// ボタンを押している（離したあとの動きでは選び直さない）
+    held: bool,
+}
+
 /// 端末に送った画像。epoch がいまのものと違うか、描いた強調 marks がいま描くべきもの（App::marks）と違えば古い。
 /// 強調が変わったページだけが古くなり、エントリは残るので、端末の画像を追える。(w, h) は PNG の画素数
 struct Img {
@@ -233,6 +263,8 @@ struct App {
     search: Search,
     /// 順方向 SyncTeX で出している丸 (ページ, 丸を描く正方形, 消す時刻)
     sync: Option<(usize, Rect, Instant)>,
+    clicks: Clicks,
+    sel: Option<Sel>,
     /// .synctex.gz のあるディレクトリ（`open --synctex-dir`）
     synctex_dir: Option<PathBuf>,
     /// 検索語の入力中なら Some（後方か, 打った文字）
@@ -330,6 +362,8 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
         jumps: Jumps::default(),
         search: Search::default(),
         sync: None,
+        clicks: Clicks::default(),
+        sel: None,
         synctex_dir: o.synctex_dir,
         prompt: None,
         msg,
@@ -499,9 +533,39 @@ impl App {
                 self.msg = Err(s);
                 self.status_dirty = true;
             }
-            Msg::Input(Event::Click(x, y)) => {
+            // 1 回のクリックは選択を消し、ドラッグに備えて押したページの文字を読む。ダブルクリックは逆方向
+            Msg::Input(Event::Press(x, y)) => {
                 self.lost = 0;
-                self.inverse(self.layout.point(self.scroll, self.pan, x, y));
+                self.dirty |= self.sel.take().is_some_and(|s| !s.lines.is_empty());
+                let at = self.layout.point(self.scroll, self.pan, x, y);
+                if self.clicks.press(Instant::now(), x, y, self.cell.0) {
+                    self.inverse(at);
+                } else if let Some((page, x, y)) = at {
+                    let text = self.doc.text(page).inspect_err(|e| {
+                        self.msg = Err(format!("p.{} の文字を読めません: {e:#}", page + 1));
+                        self.status_dirty = true;
+                    });
+                    self.sel = text.ok().map(|text| Sel {
+                        page,
+                        text,
+                        from: (x, y),
+                        lines: Vec::new(),
+                        held: true,
+                    });
+                }
+            }
+            // 選ぶのはドラッグを始めたページの中だけ。ページの外ではその端で止める
+            Msg::Input(Event::Drag(x, y)) => {
+                if let Some(s) = self.sel.as_mut().filter(|s| s.held) {
+                    let to = self.layout.clamp(s.page, self.scroll, self.pan, x, y);
+                    let lines = s.text.select(s.from, to);
+                    self.dirty |= lines != s.lines;
+                    s.lines = lines;
+                }
+            }
+            Msg::Input(Event::Release) => {
+                self.sel = self.sel.take().filter(|s| !s.lines.is_empty());
+                self.sel.iter_mut().for_each(|s| s.held = false);
             }
             Msg::Input(Event::Key(c)) => {
                 self.lost = 0;
@@ -516,8 +580,11 @@ impl App {
                         self.prompt = Some((back, String::new()));
                         self.status_dirty = true;
                     }
-                    // 隠す強調がなければ、入力途中のキーを捨てた Esc と同じくステータスだけ
-                    Some(Action::Unmark) if self.search.hidden || self.search.hits.is_empty() => {
+                    // 隠す強調も選択もなければ、入力途中のキーを捨てた Esc と同じくステータスだけ
+                    Some(Action::Unmark)
+                        if (self.search.hidden || self.search.hits.is_empty())
+                            && self.sel.is_none() =>
+                    {
                         self.status_dirty = true
                     }
                     Some(a) => {
@@ -589,7 +656,19 @@ impl App {
                 self.clear();
             }
             Action::Next(n) => self.next(n),
-            Action::Unmark => self.search.hidden = true,
+            Action::Unmark => (self.search.hidden, self.sel) = (true, None),
+            Action::Yank => match self
+                .sel
+                .take()
+                .map(|s| doc::join(s.lines.iter().map(|l| &*l.1)))
+            {
+                Some(c) if !c.is_empty() => {
+                    term::write(&term::osc52(&c));
+                    self.msg = Ok(format!("コピーしました（{} 文字）", c.chars().count()));
+                }
+                // 選んでいない（空白だけを選んだときも）
+                _ => self.msg = Ok("選択していません".into()),
+            },
             Action::Inverse => {
                 // 出している検索の一致が見えていればその位置、なければビューの中央
                 let s = &self.search;
@@ -698,16 +777,18 @@ impl App {
         self.pan = pan;
     }
 
-    /// ページ p に描く強調。検索の一致を淡く、いまの一致を濃く。順方向 SyncTeX の丸
+    /// ページ p に描く強調。検索の一致を淡く、いまの一致を濃く。文章の選択。順方向 SyncTeX の丸
     fn marks(&self, p: usize) -> Vec<(Rect, Mark)> {
         let s = &self.search;
         let i0 = s.hits.partition_point(|h| h.page < p);
         let i1 = s.hits.partition_point(|h| h.page <= p);
         let tint = |i| if s.cur == Some(i) { doc::CUR } else { doc::HIT };
+        let sel = self.sel.iter().filter(|s| s.page == p);
         let sync = self.sync.iter().filter(|f| f.0 == p);
         (i0..i1)
             .filter(|_| !s.hidden) // Esc で隠しているときは描かない
             .flat_map(|i| s.hits[i].rects.iter().map(move |&r| (r, tint(i))))
+            .chain(sel.flat_map(|s| s.lines.iter().map(|l| (l.0, doc::SEL))))
             .chain(sync.map(|f| (f.1, Mark::Dot)))
             .collect()
     }
@@ -912,6 +993,7 @@ impl App {
             .inspect_err(|e| self.msg = Err(format!("{e:#}")))?;
         self.doc = doc;
         self.epoch += 1;
+        self.sel = None; // 文字の位置が変わる
         // 一致の位置が変わるので検索し直す。いまの一致は分からなくなる
         if !self.search.query.is_empty() {
             self.search.hits = self.doc.search(&self.search.query);
@@ -1110,7 +1192,7 @@ mod tests {
         assert_eq!(feed("3J2K"), vec![Action::Pages(3), Action::Pages(-2)]);
         assert_eq!(feed("10j"), vec![Action::Lines(10)]);
         assert_eq!(
-            feed("+3-=zirq"),
+            feed("+3-=ziryq"),
             vec![
                 Action::Zoom(1),
                 Action::Zoom(-3),
@@ -1118,6 +1200,7 @@ mod tests {
                 Action::FitPage,
                 Action::Dark,
                 Action::Reload,
+                Action::Yank,
                 Action::Quit,
             ]
         );
@@ -1204,6 +1287,23 @@ mod tests {
         assert_eq!(k.pending(), "12g");
         assert_eq!(k.feed('g'), Some(Action::Page(12)));
         assert_eq!(k.pending(), "");
+    }
+
+    #[test]
+    fn double_click_needs_two_near_presses_in_time() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut c = Clicks::default();
+        // 0.5 秒以内に、縦横とも 16 px 以内で 2 回押すとダブルクリック。3 回目は数え直す
+        assert!(!c.press(t, 100, 100, 16));
+        assert!(c.press(ms(400), 116, 84, 16));
+        assert!(!c.press(ms(500), 100, 100, 16));
+        assert!(c.press(ms(1000), 100, 100, 16));
+        // 間が 0.5 秒を超える、離れている、のどちらも 1 回目として数え直す
+        assert!(!c.press(ms(2000), 100, 100, 16));
+        assert!(!c.press(ms(2501), 100, 100, 16));
+        assert!(!c.press(ms(2600), 117, 100, 16));
+        assert!(c.press(ms(2700), 117, 110, 16));
     }
 
     fn at(page: usize) -> Anchor {

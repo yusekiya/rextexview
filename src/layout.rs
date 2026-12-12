@@ -200,6 +200,14 @@ impl Layout {
             .then(|| (page, px as f32 / self.scale, (by - p.y) as f32 / self.scale))
     }
 
+    /// ビューの画素 (x, y) を、ページ page の中の位置（pt）にする。ページの外なら、そのページの端で止める（選択のドラッグ）
+    pub fn clamp(&self, page: usize, scroll: u32, pan: i64, x: u32, y: u32) -> (f32, f32) {
+        let p = self.pages[page];
+        let px = (i64::from(x) - self.left(p.w, pan)).clamp(0, i64::from(p.w));
+        let py = (i64::from(scroll) + i64::from(y) - i64::from(p.y)).clamp(0, i64::from(p.h));
+        (px as f32 / self.scale, py as f32 / self.scale)
+    }
+
     /// ページ page の矩形 r（pt）の、帯の上の縦の範囲 (上端, 下端)
     pub fn span(&self, page: usize, r: &Rect) -> (u32, u32) {
         let y = self.pages[page].y as f32;
@@ -306,6 +314,25 @@ mod tests {
         let z = Layout::new(&[A4], 1000, 800, Zoom::Width(1.5), 2000);
         let (_, x, _) = z.point(0, 250, 0, 0).unwrap();
         assert!((x - 500.0 / z.scale).abs() < 0.01);
+    }
+
+    #[test]
+    fn clamp_stops_at_the_page_edge() {
+        // 1000 px 幅に A4 を幅合わせ。2 ページ目の上端の 100 px 上から見る
+        let l = Layout::new(&[A4, A4], 1000, 800, Zoom::Width(1.0), 2000);
+        let top = l.pages[1].y - 100;
+        let (x, y) = l.clamp(1, top, 0, 500, 150);
+        assert!((x - 500.0 / l.scale).abs() < 0.01 && (y - 50.0 / l.scale).abs() < 0.01);
+        // 2 ページ目から上（1 ページ目）へ出たら上端、1 ページ目から下へ出たら下端で止まる
+        assert_eq!(l.clamp(1, top, 0, 500, 10).1, 0.0);
+        assert_eq!(
+            l.clamp(0, top, 0, 500, 700).1,
+            l.pages[0].h as f32 / l.scale
+        );
+        // 中央に置いた狭いページの左右の外は、左端・右端
+        let w = Layout::new(&[A4], 3000, 800, Zoom::Width(1.0), 2000);
+        assert_eq!(w.clamp(0, 0, 0, 10, 10).0, 0.0);
+        assert_eq!(w.clamp(0, 0, 0, 2990, 10).0, w.pages[0].w as f32 / w.scale);
     }
 
     #[test]

@@ -5,6 +5,9 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+
 use crate::kitty;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,7 +16,11 @@ pub enum Event {
     /// ホイール。上が -1、下が +1
     Wheel(i32),
     /// 左ボタンを押した位置（画素、0 始まり。SGR-Pixels 1016）
-    Click(u32, u32),
+    Press(u32, u32),
+    /// 左ボタンを押したまま動かした位置（モード 1002）
+    Drag(u32, u32),
+    /// 左ボタンを離した
+    Release,
     /// フォーカスを得た（true）、失った（false）
     Focus(bool),
     /// Kitty graphics の応答（ページ, メッセージ）
@@ -49,6 +56,11 @@ impl Size {
 
 /// 画面の文字と画像の配置を消す。`ESC[2J` は libghostty で画像のデータまで消すので使わない（NOTES.md の c0_kitty_probe）
 pub const CLEAR: &str = "\x1b[H\x1b[J";
+
+/// クリップボードにコピーする OSC 52。Rex 固有ではない（Ghostty なども受け付ける）
+pub fn osc52(text: &str) -> String {
+    format!("\x1b]52;c;{}\x1b\\", B64.encode(text))
+}
 
 /// 端末へ書いて flush する
 pub fn write(s: &str) {
@@ -87,10 +99,10 @@ impl Guard {
             prev(info);
         }));
         // 代替画面、カーソルを隠す、自動折り返しをやめる（最下行からはみ出して画面がずれないように）、
-        // マウス（押す・離す 1000、SGR 1006、画素座標 1016）、フォーカスの出入り（1004）、
+        // マウス（押す・離す 1000、押している間の動き 1002、SGR 1006、画素座標 1016）、フォーカスの出入り（1004）、
         // Kitty のキーボード拡張（CSI > 1 u。Rex は従来の送り方では Ctrl-i を送らないため）
         write(&format!(
-            "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1016h\x1b[?1004h\x1b[>1u{CLEAR}"
+            "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016h\x1b[?1004h\x1b[>1u{CLEAR}"
         ));
         Ok(Guard)
     }
@@ -98,7 +110,9 @@ impl Guard {
 
 fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
-        write("\x1b[<u\x1b[?1004l\x1b[?1016l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l");
+        write(
+            "\x1b[<u\x1b[?1004l\x1b[?1016l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l",
+        );
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
@@ -190,20 +204,22 @@ pub fn parse(buf: &[u8], evs: &mut Vec<Event>) -> usize {
     i
 }
 
-/// ESC [ の後ろ（終端文字を含む）。SGR マウスは `< ボタン ; x ; y M`（押す）/ `m`（離す）で、
-/// 修飾キー（4, 8, 16）を除いて 0 が左ボタン、64 / 65 がホイール。離す・ドラッグ（+32）・ほかのボタンは捨てる
+/// ESC [ の後ろ（終端文字を含む）。SGR マウスは `< ボタン ; x ; y M`（押す・動き）/ `m`（離す）で、
+/// 修飾キー（4, 8, 16）を除いて 0 が左ボタン、32 が左ボタンを押したままの動き、64 / 65 がホイール。ほかのボタンは捨てる
 fn csi(s: &str, evs: &mut Vec<Event>) {
     let mouse: Option<Vec<u32>> = s
         .strip_prefix('<')
-        .and_then(|b| b.strip_suffix('M'))
+        .and_then(|b| b.strip_suffix(['M', 'm']))
         .map(|b| b.split(';').filter_map(|n| n.parse().ok()).collect());
     evs.extend(match (s, mouse.as_deref()) {
         ("I", _) => Some(Event::Focus(true)),
         ("O", _) => Some(Event::Focus(false)),
-        (_, Some(&[b, x, y])) => match b & !0b11100 {
-            0 => Some(Event::Click(x, y)),
-            64 => Some(Event::Wheel(-1)),
-            65 => Some(Event::Wheel(1)),
+        (_, Some(&[b, x, y])) => match (b & !0b11100, s.ends_with('m')) {
+            (0, false) => Some(Event::Press(x, y)),
+            (0, true) => Some(Event::Release),
+            (32, false) => Some(Event::Drag(x, y)),
+            (64, false) => Some(Event::Wheel(-1)),
+            (65, false) => Some(Event::Wheel(1)),
             _ => None,
         },
         _ => s.strip_suffix('u').and_then(key_u).map(Event::Key),
@@ -288,17 +304,38 @@ mod tests {
         assert_eq!(n, 46);
         assert_eq!(
             e,
-            vec![Event::Wheel(-1), Event::Wheel(1), Event::Click(10, 10)]
+            vec![
+                Event::Wheel(-1),
+                Event::Wheel(1),
+                Event::Press(10, 10),
+                Event::Release
+            ]
         );
         // Shift 付きのホイールも同じ
         assert_eq!(run(b"\x1b[<69;1;1M").0, vec![Event::Wheel(1)]);
     }
 
     #[test]
-    fn sgr_mouse_left_press_is_a_click() {
-        // 左端・上端の 0 と、Ctrl 付きの押す。右ボタン（2）、ドラッグ（32）、離す（m）は捨てる
-        let (e, _) = run(b"\x1b[<0;0;0M\x1b[<16;5;7M\x1b[<2;1;1M\x1b[<32;3;3M\x1b[<0;3;3m");
-        assert_eq!(e, vec![Event::Click(0, 0), Event::Click(5, 7)]);
+    fn sgr_mouse_left_press_drag_release() {
+        // 左端・上端の 0 と、Ctrl 付きの押す、左ボタンのドラッグ（32）と離す（m）。
+        // 右ボタン（2）、右ボタンのドラッグ（34）、右ボタンを離す、座標の欠けたものは捨てる
+        let (e, _) = run(
+            b"\x1b[<0;0;0M\x1b[<16;5;7M\x1b[<2;1;1M\x1b[<32;3;4M\x1b[<34;3;3M\x1b[<2;1;1m\x1b[<0;3;3m\x1b[<0;3M",
+        );
+        assert_eq!(
+            e,
+            vec![
+                Event::Press(0, 0),
+                Event::Press(5, 7),
+                Event::Drag(3, 4),
+                Event::Release
+            ]
+        );
+    }
+
+    #[test]
+    fn osc52_copies_base64() {
+        assert_eq!(osc52("和文 a"), "\x1b]52;c;5ZKM5paHIGE=\x1b\\");
     }
 
     #[test]
