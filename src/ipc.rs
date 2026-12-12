@@ -37,6 +37,8 @@ pub enum Call {
         line: u32,
         #[serde(default)]
         col: u32,
+        /// 送り手（forward を実行したエディタ）のブロック。逆方向のあとでフォーカスを戻す先にする
+        origin_block: Option<String>,
     },
     Search {
         query: String,
@@ -149,6 +151,11 @@ fn answer<T>(
     Ok(())
 }
 
+/// PDF を開いているビューワが動いているか（ソケットにつながるか）。PDF がなければ Err
+pub fn running(pdf: &Path) -> anyhow::Result<bool> {
+    Ok(UnixStream::connect(base().join(socket_name(pdf)?)).is_ok())
+}
+
 /// PDF を開いているビューワに要求を 1 つ送り、結果を返す。ビューワが動いていないか、失敗が返れば Err
 pub fn request(pdf: &Path, call: &Call) -> anyhow::Result<Value> {
     let path = base().join(socket_name(pdf)?);
@@ -191,7 +198,19 @@ mod tests {
             Ok(Call::ForwardSearch {
                 tex: "/a/main.tex".into(),
                 line: 12,
-                col: 0
+                col: 0,
+                origin_block: None
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"method":"forward_search","args":{"tex":"/a.tex","line":1,"origin_block":"block:x"}}"#
+            ),
+            Ok(Call::ForwardSearch {
+                tex: "/a.tex".into(),
+                line: 1,
+                col: 0,
+                origin_block: Some("block:x".into())
             })
         );
         assert_eq!(
@@ -216,12 +235,15 @@ mod tests {
             serde_json::to_string(&Call::Info {}).unwrap(),
             r#"{"method":"info","args":{}}"#
         );
-        let f = Call::ForwardSearch {
-            tex: "/a/b.tex".into(),
-            line: 3,
-            col: 0,
-        };
-        assert_eq!(parse(&serde_json::to_string(&f).unwrap()), Ok(f));
+        for origin_block in [None, Some("block:01".into())] {
+            let f = Call::ForwardSearch {
+                tex: "/a/b.tex".into(),
+                line: 3,
+                col: 0,
+                origin_block,
+            };
+            assert_eq!(parse(&serde_json::to_string(&f).unwrap()), Ok(f));
+        }
     }
 
     #[test]

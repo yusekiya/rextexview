@@ -1,7 +1,7 @@
 //! 状態、キーマップ、メインループ。入力・ファイル監視・ソケットはスレッドに分け、mpsc でメインループに集める。
 //! ラスタライズはメインスレッドで行う（mupdf の Document はスレッドをまたげない）。先読みは入力がないときに 1 枚ずつ。
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -13,8 +13,9 @@ use crate::config::{Config, Transfer};
 use crate::doc::{self, Doc, Hit, Mark, Rect};
 use crate::ipc::{self, Call};
 use crate::layout::{self, Anchor, Layout, Zoom};
+use crate::rex::{self, Job, Rex};
 use crate::term::{self, Event, Size};
-use crate::{kitty, rex, synctex};
+use crate::{OpenArgs, kitty, synctex};
 
 /// 見えているページの前後に先読みする枚数（片側の上限。実際の枚数は graphics.budget_mb で決まる）
 const AHEAD: usize = 2;
@@ -35,7 +36,7 @@ enum Msg {
     Changed,
     /// ソケット API の要求（ソケットのスレッドから）。結果を送り返す
     Call(Call, ipc::Reply),
-    /// ステータスに出す知らせ（逆方向のコマンドを待つスレッドから）
+    /// ステータスに出す失敗の知らせ（子プロセスを待つスレッドから）
     Note(String),
 }
 
@@ -236,7 +237,8 @@ struct App {
     synctex_dir: Option<PathBuf>,
     /// 検索語の入力中なら Some（後方か, 打った文字）
     prompt: Option<(bool, String)>,
-    msg: String,
+    /// ステータスに出す知らせ。Err は失敗（Rex には state=error で知らせる）
+    msg: Result<String, String>,
     reloads: u32,
     relayout_at: Option<Instant>,
     dirty: bool,
@@ -248,8 +250,12 @@ struct App {
     files: VecDeque<usize>,
     /// 前のキー入力から、端末に消された画像を送り直した回数
     lost: u32,
-    /// 逆方向のコマンドを待つスレッドに渡す
+    /// 子プロセスを待つスレッドに渡す
     tx: Sender<Msg>,
+    /// Rex の中で動いていれば Some
+    rex: Option<Rex>,
+    /// 逆方向のあとでフォーカスを戻すブロック（`--origin-block` か、直前に forward を送ってきたブロック）
+    origin: Option<String>,
 }
 
 /// 画像を置く範囲（最下行のステータスを除く）の画素数
@@ -257,12 +263,10 @@ fn view(size: Size, cell: (u32, u32)) -> (u32, u32) {
     (size.cols * cell.0, size.rows.saturating_sub(1) * cell.1)
 }
 
-pub fn run(
-    cfg: Config,
-    path: &Path,
-    page: usize,
-    synctex_dir: Option<PathBuf>,
-) -> anyhow::Result<()> {
+pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
+    let path = o.pdf.as_path();
+    // OSC7577_TOKEN を環境から消すので、スレッドを起こす前に作る
+    let rex = Rex::new(path, o.synctex_dir.as_deref());
     let doc = Doc::open(path, false).with_context(|| path.display().to_string())?;
     let size = Size::now().context("端末の大きさを取れません")?;
     let cell = size.cell().context(
@@ -271,7 +275,7 @@ pub fn run(
     let file = match cfg.graphics.transfer {
         Transfer::File => true,
         Transfer::Direct => false,
-        Transfer::Auto => rex::block().is_some(),
+        Transfer::Auto => rex.is_some(),
     };
     let dir = if file { Some(image_dir()?) } else { None };
     let zoom = Zoom::Width(1.0);
@@ -280,9 +284,23 @@ pub fn run(
     let (tx, rx) = mpsc::channel();
     // ソケットを作れなくても（同じ PDF のビューワが動いているなど）、ビューワとしては動く
     let server = ipc::serve(path, tx.clone(), Msg::Call);
+    // forward が続いて rex split が 2 回走ったときは、先に起動したビューワに順方向を頼んで終わる（このブロックは閉じる）
+    if let (Err(_), Some(tex), Some(line)) = (&server, o.forward_tex.clone(), o.forward_line)
+        && ipc::running(path)?
+    {
+        let origin_block = o.origin_block;
+        let call = ipc::Call::ForwardSearch {
+            tex,
+            line,
+            col: 0,
+            origin_block,
+        };
+        _ = ipc::request(path, &call); // 失敗は先のビューワのステータスに出る
+        return Ok(());
+    }
     let msg = match &server {
-        Ok(_) => String::new(),
-        Err(e) => format!("順方向検索を受けられません: {e:#}"),
+        Ok(_) => Ok(String::new()),
+        Err(e) => Err(format!("順方向検索を受けられません: {e:#}")),
     };
     let mut app = App {
         name: path.file_name().map_or_else(
@@ -292,7 +310,7 @@ pub fn run(
         path: path.to_path_buf(),
         dark: cfg.view.dark,
         scroll: layout.scroll_to(Anchor {
-            page: page.saturating_sub(1),
+            page: o.page.saturating_sub(1),
             y_pt: 0.0,
         }),
         cfg,
@@ -310,7 +328,7 @@ pub fn run(
         jumps: Jumps::default(),
         search: Search::default(),
         sync: None,
-        synctex_dir,
+        synctex_dir: o.synctex_dir,
         prompt: None,
         msg,
         reloads: 0,
@@ -321,12 +339,25 @@ pub fn run(
         files: VecDeque::new(),
         lost: 0,
         tx: tx.clone(),
+        rex,
+        origin: o.origin_block,
     };
+    if let Some(r) = &app.rex {
+        spawn(vec![rex::rename(&r.block, path)], tx.clone());
+    }
+    // forward が rex split で起動したときは、起動した直後に順方向をする
+    if let (Some(tex), Some(line)) = (&o.forward_tex, o.forward_line)
+        && let Err(e) = app.forward(tex, line, 0)
+    {
+        app.msg = Err(format!("{e:#}"));
+    }
     let guard = term::Guard::enter()?;
     term::spawn_reader(tx.clone(), Msg::Input);
     spawn_watcher(path.to_path_buf(), tx);
     app.main_loop(&rx);
-    let bye: String = app.imgs.keys().map(|&p| kitty::delete(p)).collect();
+    // ここに来るのは q で終わるときだけ（端末を失ったときは来ない）なので、Rex の記録を消してよい
+    let imgs = app.imgs.keys().map(|&p| kitty::delete(p));
+    let bye: String = imgs.chain(app.rex.as_ref().map(Rex::bye)).collect();
     term::write(&bye);
     drop(guard);
     if let Some(d) = &app.dir {
@@ -347,46 +378,42 @@ fn image_dir() -> anyhow::Result<PathBuf> {
     Ok(d)
 }
 
-/// 逆方向のコマンド（Inverse::script）を `sh -c` で実行し、.tex のパスと行を位置パラメータ $1 と $2 で渡す（パスをシェルに解釈させない）。
-/// 別のスレッドで終わるのを待ち、失敗したら stderr を、10 秒で終わらなければ止めて（`nvim --headless` はコマンドが失敗すると終わらない）、
+/// 子プロセス（逆方向のコマンドと `rex`）を別のスレッドで順に実行する。(名前, コマンド) の名前は知らせの文に使う。
+/// 失敗（0 以外の終了）したらそこで止めて stderr を、10 秒で終わらなければ止めて（`nvim --headless` はコマンドが失敗すると終わらない）、
 /// ステータスで知らせる。画面を崩さないよう、標準出力はつながない
-fn spawn_inverse(script: String, file: PathBuf, line: u32, tx: Sender<Msg>) {
+fn spawn(cmds: Vec<Job>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
-        let note = |s: String| drop(tx.send(Msg::Note(s)));
-        let child = Command::new("sh")
-            .args(["-c", &script, "rextexview"])
-            .arg(&file)
-            .arg(line.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => return note(format!("逆方向のコマンドを実行できません: {e}")),
-        };
-        for _ in 0..100 {
-            match child.try_wait() {
-                Ok(Some(st)) if st.success() => return,
-                Ok(Some(st)) => {
-                    let out = child
-                        .wait_with_output()
-                        .map(|o| o.stderr)
-                        .unwrap_or_default();
-                    let err = String::from_utf8_lossy(&out);
-                    return note(format!(
-                        "逆方向のコマンドが失敗しました（{st}）: {}",
-                        err.trim()
-                    ));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => return,
+        for (what, mut c) in cmds {
+            if let Err(e) = wait(what, &mut c) {
+                let _ = tx.send(Msg::Note(e));
+                return;
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        note("逆方向のコマンドが 10 秒で終わらないので止めました".into());
     });
+}
+
+/// 子プロセスを実行して終わるのを待つ。失敗は知らせる文にする（spawn と、forward の rex split）
+pub fn wait(what: &str, c: &mut Command) -> Result<(), String> {
+    let mut child = (c.stdin(Stdio::null()).stdout(Stdio::null()))
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{what}を実行できません: {e}"))?;
+    for _ in 0..1000 {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(()),
+            Ok(Some(st)) => {
+                let out = child.wait_with_output().map(|o| o.stderr);
+                let err = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
+                return Err(format!("{what}が失敗しました（{st}）: {}", err.trim()));
+            }
+            // 逆方向のコマンドが終わったら、すぐ次の rex block focus に移れるように短く待つ
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("{what}を待てません: {e}")),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(format!("{what}が 10 秒で終わらないので止めました"))
 }
 
 /// PDF の mtime と大きさを 250 ms ごとに見る。変わったあと 2 回続けて同じになったら知らせる
@@ -431,6 +458,7 @@ impl App {
                 }
             }
             self.check_size();
+            self.report();
             if self.sync.as_ref().is_some_and(|s| s.2 <= Instant::now()) {
                 self.sync = None;
                 self.dirty = true;
@@ -459,15 +487,13 @@ impl App {
             Msg::Changed if doc::stamp(&self.path) == self.doc.stamp => {}
             Msg::Changed => _ = self.reload(),
             Msg::Call(c, reply) => {
-                let r = self.call(c).map_err(|e| {
-                    self.msg = format!("{e:#}");
-                    self.msg.clone()
-                });
+                let r = (self.call(c).map_err(|e| format!("{e:#}")))
+                    .inspect_err(|e| self.msg = Err(e.clone()));
                 let _ = reply.send(r);
                 self.dirty = true;
             }
             Msg::Note(s) => {
-                self.msg = s;
+                self.msg = Err(s);
                 self.status_dirty = true;
             }
             Msg::Input(Event::Click(x, y)) => {
@@ -480,7 +506,7 @@ impl App {
                     self.edit(c);
                     return true;
                 }
-                self.msg.clear();
+                self.msg = Ok(String::new());
                 match self.keys.feed(c) {
                     Some(Action::Quit) => return false,
                     Some(Action::Prompt(back)) => {
@@ -533,7 +559,8 @@ impl App {
                 let g = (f + 0.1 * d as f32).clamp(0.1, self.layout.max_zoom);
                 if d > 0 && g <= f {
                     let w = self.cfg.graphics.max_width;
-                    self.msg = format!("これ以上拡大できません（graphics.max_width = {w} px）");
+                    let s = format!("これ以上拡大できません（graphics.max_width = {w} px）");
+                    self.msg = Ok(s);
                 }
                 self.set_zoom(Zoom::Width(g));
             }
@@ -635,7 +662,7 @@ impl App {
         let n = if s.back { -n } else { n };
         let Some((i, wrapped)) = next_hit(&tops, cur, self.scroll, n) else {
             if !s.query.is_empty() {
-                self.msg = format!("見つかりません: {}", s.query);
+                self.msg = Ok(format!("見つかりません: {}", s.query));
             }
             return;
         };
@@ -644,12 +671,12 @@ impl App {
         self.search.hidden = false;
         self.reveal(page, &r);
         if wrapped {
-            self.msg = if n < 0 {
+            self.msg = Ok(if n < 0 {
                 "先頭から末尾へ折り返しました"
             } else {
                 "末尾から先頭へ折り返しました"
             }
-            .into();
+            .into());
         }
     }
 
@@ -706,21 +733,30 @@ impl App {
         Ok(json!({ "page": page + 1, "point": point, "rects": boxes }))
     }
 
-    /// 逆方向 SyncTeX: (ページ, x, y)（pt）にある .tex の行を、inverse.command でエディタに開かせる。None はページの外
+    /// 逆方向 SyncTeX: (ページ, x, y)（pt）にある .tex の行を、inverse.command でエディタに開かせ、
+    /// 起動元のブロックへフォーカスを戻す。None はページの外
     fn inverse(&mut self, at: Option<(usize, f32, f32)>) {
         self.status_dirty = true;
         let Some((page, x, y)) = at else {
-            self.msg = "ページの外です".into();
+            self.msg = Ok("ページの外です".into());
             return;
         };
         let (x, y) = layout::to_synctex(x, y, &self.doc.synctex_matrix(page));
         match synctex::edit(page, x, y, &self.path, self.synctex_dir.as_deref()) {
             Ok((file, line)) => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
-                self.msg = format!("逆方向: {name}:{line}");
-                spawn_inverse(self.cfg.inverse.script(), file, line, self.tx.clone());
+                self.msg = Ok(format!("逆方向: {name}:{line}"));
+                // .tex のパスと行は位置パラメータ $1 と $2 で渡す（パスをシェルに解釈させない。Inverse::script）
+                let mut sh = Command::new("sh");
+                sh.args(["-c", &self.cfg.inverse.script(), "rextexview"]);
+                sh.arg(&file).arg(line.to_string());
+                let mut cmds = vec![("逆方向のコマンド", sh)];
+                if let (Some(_), Some(o)) = (&self.rex, &self.origin) {
+                    cmds.push(rex::focus(o));
+                }
+                spawn(cmds, self.tx.clone());
             }
-            Err(e) => self.msg = format!("逆方向: {e:#}"),
+            Err(e) => self.msg = Err(format!("逆方向: {e:#}")),
         }
     }
 
@@ -736,8 +772,8 @@ impl App {
                     "pages": n,
                     "zoom": self.zoom_f(),
                     "dark": self.dark,
-                    "block_id": rex::block(),
-                    "origin_block": null, // Phase 4（--origin-block と、forward を送ってきたブロック）
+                    "block_id": self.rex.as_ref().map(|r| &r.block),
+                    "origin_block": self.origin,
                     "synctex": synctex::available(&self.path, dir),
                 })
             }
@@ -745,7 +781,23 @@ impl App {
                 self.act(Action::Page(page));
                 json!({ "page": page.clamp(1, n) })
             }
-            Call::ForwardSearch { tex, line, col } => self.forward(&tex, line, col)?,
+            Call::ForwardSearch {
+                tex,
+                line,
+                col,
+                origin_block,
+            } => {
+                // キー入力と同じく前の知らせを消す（成功した forward のあとに前の失敗を残さない）
+                self.msg = Ok(String::new());
+                // 送り手のブロックを、逆方向のあとでフォーカスを戻す先にする（--origin-block より新しいほうを使う）
+                self.origin = origin_block.or(self.origin.take());
+                let v = self.forward(&tex, line, col)?;
+                // rex split で起動したときは、split がフォーカスを決めている（起動直後の forward はここを通らない）
+                if let Some(r) = self.rex.as_ref().filter(|_| self.cfg.forward.focus_viewer) {
+                    spawn(vec![rex::focus(&r.block)], self.tx.clone());
+                }
+                v
+            }
             Call::Search { query, backward } => {
                 self.find(query, backward);
                 let s = &self.search;
@@ -757,6 +809,22 @@ impl App {
                 json!({})
             }
         })
+    }
+
+    /// Rex に状態（OSC 7501）と、再起動で開き直すコマンド（OSC 7577）を知らせる。送るかどうかは Rex::report が決める
+    fn report(&mut self) {
+        let Some(_) = &self.rex else { return };
+        let page = self.page() + 1;
+        let e = self
+            .msg
+            .as_ref()
+            .err()
+            .map_or(String::new(), |e| format!(": {e}"));
+        let msg = format!("{} p.{page}/{}{e}", self.name, self.doc.sizes.len());
+        let err = self.msg.is_err();
+        if let Some(s) = self.rex.as_mut().and_then(|r| r.report(&msg, err, page)) {
+            term::write(&s);
+        }
     }
 
     /// 現在ページ（ビューの縦の中央を含むページ、0 始まり）
@@ -838,7 +906,7 @@ impl App {
         self.dirty = true;
         let doc = Doc::open(&self.path, true)
             .context("再読み込みできません")
-            .inspect_err(|e| self.msg = format!("{e:#}"))?;
+            .inspect_err(|e| self.msg = Err(format!("{e:#}")))?;
         self.doc = doc;
         self.epoch += 1;
         // 一致の位置が変わるので検索し直す。いまの一致は分からなくなる
@@ -848,7 +916,7 @@ impl App {
         }
         self.reloads += 1;
         self.relayout();
-        self.msg = format!("再読み込み（{} 回目）", self.reloads);
+        self.msg = Ok(format!("再読み込み（{} 回目）", self.reloads));
         Ok(())
     }
 
@@ -893,7 +961,7 @@ impl App {
             if !self.fresh(p) {
                 match self.transmit(p) {
                     Ok(s) => *out += &s,
-                    Err(e) => self.msg = format!("p.{} を描けません: {e:#}", p + 1),
+                    Err(e) => self.msg = Err(format!("p.{} を描けません: {e:#}", p + 1)),
                 }
             }
         }
@@ -920,7 +988,7 @@ impl App {
             Ok(s) => term::write(&s),
             // 描き直すと同じページをまた先読みして失敗し続けるので、ステータスだけ書き直す
             Err(e) => {
-                self.msg = format!("p.{} を描けません: {e:#}", p + 1);
+                self.msg = Err(format!("p.{} を描けません: {e:#}", p + 1));
                 self.status_dirty = true;
             }
         }
@@ -963,7 +1031,7 @@ impl App {
         }
         if !msg.starts_with("ENOENT") {
             // 描き直すと同じエラーが返り続けることがあるので、ステータスだけ書き直す
-            self.msg = format!("p.{} の画像: {msg}", page + 1);
+            self.msg = Err(format!("p.{} の画像: {msg}", page + 1));
             self.status_dirty = true;
             return;
         }
@@ -973,7 +1041,7 @@ impl App {
             if self.lost <= MAX_RESEND {
                 self.dirty = true;
             } else {
-                self.msg = "端末に画像を消され続けています（graphics.budget_mb か max_width を下げてください）".into();
+                self.msg = Err("端末に画像を消され続けています（graphics.budget_mb か max_width を下げてください）".into());
                 self.status_dirty = true;
             }
         }
@@ -1004,10 +1072,8 @@ impl App {
             format!("  {}{} {i}/{}", slash(s.back), s.query, s.hits.len())
         };
         let n = self.doc.sizes.len();
-        let left = format!(
-            " {}  p.{cur}/{n}  {zoom}{dark}{found}  {}",
-            self.name, self.msg
-        );
+        let (Ok(msg) | Err(msg)) = &self.msg;
+        let left = format!(" {}  p.{cur}/{n}  {zoom}{dark}{found}  {msg}", self.name);
         let (right, rw) = term::fit(&self.keys.pending(), cols);
         let (left, lw) = term::fit(&left, cols.saturating_sub(rw + 1));
         let pad = " ".repeat(cols.saturating_sub(lw + rw));

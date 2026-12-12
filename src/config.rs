@@ -1,5 +1,4 @@
 //! `config.toml` の読み込みと既定値。ファイルがなければすべて既定値で動く。
-//! 後のフェーズで使う節（`[open]` `[forward]`。Phase 4）は、使い始めるフェーズで足す。それまでは読み飛ばす。
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -8,9 +7,37 @@ use serde::Deserialize;
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub open: Open,
+    pub forward: Forward,
     pub view: View,
     pub graphics: Graphics,
     pub inverse: Inverse,
+}
+
+/// forward でビューワを新しく起動するときの配置（`rex split` の `--split` と `--ratio`）
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct Open {
+    /// right / left / above / below（確かめずに `rex split --split` に渡す）
+    pub split: String,
+    /// 新しいブロックが占める割合 (%)
+    pub ratio: u32,
+}
+
+impl Default for Open {
+    fn default() -> Self {
+        Open {
+            split: "right".into(),
+            ratio: 50,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Forward {
+    /// 順方向のあとでフォーカスをビューワへ移す（既定はエディタに残す）
+    pub focus_viewer: bool,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +146,8 @@ mod tests {
         assert_eq!(c.graphics.transfer, Transfer::Auto);
         assert_eq!(c.graphics.max_width, 2000);
         assert_eq!(c.graphics.budget_mb, 100);
+        assert_eq!((c.open.split.as_str(), c.open.ratio), ("right", 50));
+        assert!(!c.forward.focus_viewer);
         assert_eq!(
             c.inverse.script(),
             r#"nvim --headless -c "VimtexInverseSearch $2 '$1'""#
@@ -126,11 +155,12 @@ mod tests {
     }
 
     #[test]
-    fn partial_file_keeps_other_defaults_and_skips_later_sections() {
+    fn partial_file_keeps_other_defaults() {
         let c = parse(
             "[open]\nsplit = \"left\"\n[view]\ndark = true\n[graphics]\ntransfer = \"direct\"\n",
         )
         .unwrap();
+        assert_eq!((c.open.split.as_str(), c.open.ratio), ("left", 50));
         assert!(c.view.dark);
         assert_eq!(c.view.scroll_lines, 3);
         assert_eq!(c.graphics.transfer, Transfer::Direct);
@@ -143,5 +173,6 @@ mod tests {
     fn bad_value_is_an_error() {
         assert!(parse("[graphics]\ntransfer = \"ftp\"\n").is_err());
         assert!(parse("[view]\nscroll_lines = -1\n").is_err());
+        assert!(parse("[forward]\nfocus_viewer = \"yes\"\n").is_err());
     }
 }
