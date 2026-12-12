@@ -75,9 +75,9 @@ vim.g.vimtex_view_general_viewer = 'rextexview'
 vim.g.vimtex_view_general_options = 'forward --line @line --tex @tex @pdf'
 ```
 
-`\lv` (`:VimtexView`) shows the current line in the viewer with a red dot. Inside Rex, if no viewer has
-the PDF open, one opens to the right of the editor and focus stays in the editor. Double-click a word
-in the viewer (or press `gs`) to jump back to the source line in Neovim.
+The command `:VimtexView` shows the current line in the viewer with a red dot.
+Inside Rex, if no viewer has the PDF open, one opens to the right of the editor and focus stays in the editor.
+Double-click a word in the viewer (or press `gs`) to jump back to the source line in Neovim.
 
 Inverse search runs `nvim --headless -c "VimtexInverseSearch …"`, so VimTeX must be loaded at startup,
 not lazily. To use another editor, change `inverse.command` (see
