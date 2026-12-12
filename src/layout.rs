@@ -58,6 +58,7 @@ pub struct Layout {
 impl Layout {
     /// `sizes` は各ページの大きさ（pt）。どのページにも同じ倍率を使い、いちばん大きいページで合わせる。
     /// 幅合わせの基準は min(view_w, max_width)。ビューが max_width より広ければ、ページは中央に置く（配置で拡大はしない）。
+    /// max_width は 100 px 未満なら 100 px にする。
     pub fn new(
         sizes: &[(f32, f32)],
         view_w: u32,
@@ -68,6 +69,7 @@ impl Layout {
         let (mw, mh) = sizes
             .iter()
             .fold((1.0f32, 1.0f32), |(a, b), &(w, h)| (a.max(w), b.max(h)));
+        let max_width = max_width.max(100);
         let fit_w = view_w.clamp(1, max_width) as f32;
         let fit_page = (view_h.max(1) as f32 / mh / (fit_w / mw)).min(1.0);
         let max_zoom = max_width as f32 / fit_w;
@@ -129,14 +131,22 @@ impl Layout {
         (y.round().max(0.0) as u32).min(self.max_scroll())
     }
 
-    /// scroll より下にある最初のページの上端
-    pub fn next_top(&self, scroll: u32) -> Option<u32> {
-        self.pages.iter().map(|p| p.y).find(|&y| y > scroll)
-    }
-
-    /// scroll より上にある最後のページの上端
-    pub fn prev_top(&self, scroll: u32) -> Option<u32> {
-        self.pages.iter().rev().map(|p| p.y).find(|&y| y < scroll)
+    /// scroll から n ページ先（負なら前）のページの上端。数えはじめは、先なら scroll より下にある最初のページ、
+    /// 前なら scroll より上にある最後のページ。その向きにページがなければ scroll のまま。
+    pub fn page_top(&self, scroll: u32, n: i64) -> u32 {
+        let (k, len) = (n.unsigned_abs() as usize, self.pages.len());
+        let i = match n.signum() {
+            1 => {
+                let first = self.pages.partition_point(|p| p.y <= scroll);
+                (first < len).then(|| (first + k - 1).min(len - 1))
+            }
+            -1 => {
+                let above = self.pages.partition_point(|p| p.y < scroll);
+                (above > 0).then(|| above.saturating_sub(k))
+            }
+            _ => None,
+        };
+        i.map_or(scroll, |i| self.pages[i].y.min(self.max_scroll()))
     }
 
     /// ビューに見える部分の配置。ページはビューの中央に置き、pan だけ左へずらす（ビューより広いページは両端が切れる）。
@@ -323,11 +333,20 @@ mod tests {
         assert_eq!(l.page_at(0), 0);
         assert_eq!(l.page_at(y1 - 1), 0); // 余白は上のページ
         assert_eq!(l.page_at(y1), 1);
-        assert_eq!(l.next_top(0), Some(y1));
-        assert_eq!(l.next_top(y1), Some(l.pages[2].y));
-        assert_eq!(l.prev_top(y1 + 10), Some(y1));
-        assert_eq!(l.prev_top(y1), Some(0));
-        assert_eq!(l.prev_top(0), None);
+        let y2 = l.pages[2].y;
+        assert_eq!(l.page_top(0, 1), y1);
+        assert_eq!(l.page_top(0, 2), y2);
+        assert_eq!(l.page_top(0, 5), y2); // 最後のページで止まる
+        assert_eq!(l.page_top(y1, 1), y2);
+        assert_eq!(l.page_top(y2 + 10, 1), y2 + 10); // 下にページがない
+        assert_eq!(l.page_top(y1 + 10, -1), y1);
+        assert_eq!(l.page_top(y1, -1), 0);
+        assert_eq!(l.page_top(y2 + 10, -2), y1);
+        assert_eq!(l.page_top(y1 + 10, -5), 0);
+        assert_eq!(l.page_top(0, -1), 0);
+        // ページの上端が max_scroll より下なら max_scroll
+        let t = Layout::new(&[A4, A4, A4], 1000, 2000, Zoom::Width(1.0), 2000);
+        assert_eq!(t.page_top(0, 2), t.max_scroll());
     }
 
     #[test]

@@ -73,19 +73,19 @@ pub fn load() -> anyhow::Result<Config> {
         return Ok(Config::default());
     };
     match std::fs::read_to_string(&p) {
-        Ok(s) => parse(&s).with_context(|| format!("{} を読めません", p.display())),
+        Ok(s) => toml::from_str(&s).with_context(|| format!("{} を読めません", p.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(e).with_context(|| format!("{} を読めません", p.display())),
     }
 }
 
-fn parse(s: &str) -> anyhow::Result<Config> {
-    Ok(toml::from_str(s)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(s: &str) -> Result<Config, toml::de::Error> {
+        toml::from_str(s)
+    }
 
     #[test]
     fn empty_file_gives_defaults() {

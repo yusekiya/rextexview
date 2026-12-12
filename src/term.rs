@@ -14,8 +14,8 @@ pub enum Event {
     Wheel(i32),
     /// フォーカスを得た（true）、失った（false）
     Focus(bool),
-    /// Kitty graphics の応答（画像 ID, メッセージ）
-    Kitty(u32, String),
+    /// Kitty graphics の応答（ページ, メッセージ）
+    Kitty(usize, String),
 }
 
 /// 端末の大きさ（セル数と画素）
@@ -44,6 +44,9 @@ impl Size {
             .then(|| (self.w / self.cols, self.h / self.rows))
     }
 }
+
+/// 画面の文字と画像の配置を消す。`ESC[2J` は libghostty で画像のデータまで消すので使わない（NOTES.md の c0_kitty_probe）
+pub const CLEAR: &str = "\x1b[H\x1b[J";
 
 /// 端末へ書いて flush する
 pub fn write(s: &str) {
@@ -83,9 +86,9 @@ impl Guard {
         }));
         // 代替画面、カーソルを隠す、自動折り返しをやめる（最下行からはみ出して画面がずれないように）、
         // マウス（押す・離す 1000、SGR 1006、画素座標 1016）、フォーカスの出入り（1004）
-        write(
-            "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1016h\x1b[?1004h\x1b[H\x1b[J",
-        );
+        write(&format!(
+            "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1016h\x1b[?1004h{CLEAR}"
+        ));
         Ok(Guard)
     }
 }
@@ -152,8 +155,8 @@ pub fn parse(buf: &[u8], evs: &mut Vec<Event>) -> usize {
                 let Some(n) = rest[2..].windows(2).position(|w| w == b"\x1b\\") else {
                     return i;
                 };
-                if let Some((id, msg)) = kitty::reply(&String::from_utf8_lossy(&rest[2..n + 2])) {
-                    evs.push(Event::Kitty(id, msg.to_string()));
+                if let Some((page, msg)) = kitty::reply(&String::from_utf8_lossy(&rest[2..n + 2])) {
+                    evs.push(Event::Kitty(page, msg.to_string()));
                 }
                 n + 4
             }
@@ -184,23 +187,19 @@ pub fn parse(buf: &[u8], evs: &mut Vec<Event>) -> usize {
     i
 }
 
-/// ESC [ の後ろ（終端文字を含む）
+/// ESC [ の後ろ（終端文字を含む）。SGR マウスは `< ボタン ; x ; y M`（押す）/ `m`（離す）で、
+/// 修飾キー（4, 8, 16）を除いて 64 / 65 がホイール
 fn csi(s: &str, evs: &mut Vec<Event>) {
-    match s {
-        "I" => evs.push(Event::Focus(true)),
-        "O" => evs.push(Event::Focus(false)),
-        _ => {
-            // SGR マウス `< ボタン ; x ; y M`（押す）/ `m`（離す）。修飾キー（4, 8, 16）を除いて 64 / 65 がホイール
-            let Some(body) = s.strip_prefix('<').and_then(|b| b.strip_suffix('M')) else {
-                return;
-            };
-            match body.split(';').next().and_then(|b| b.parse::<u32>().ok()) {
-                Some(b) if b & !0b11100 == 64 => evs.push(Event::Wheel(-1)),
-                Some(b) if b & !0b11100 == 65 => evs.push(Event::Wheel(1)),
-                _ => {}
-            }
-        }
-    }
+    let button = s
+        .strip_prefix('<')
+        .and_then(|b| b.strip_suffix('M')?.split(';').next()?.parse::<u32>().ok());
+    evs.extend(match (s, button.map(|b| b & !0b11100)) {
+        ("I", _) => Some(Event::Focus(true)),
+        ("O", _) => Some(Event::Focus(false)),
+        (_, Some(64)) => Some(Event::Wheel(-1)),
+        (_, Some(65)) => Some(Event::Wheel(1)),
+        _ => None,
+    });
 }
 
 #[cfg(test)]
@@ -253,7 +252,7 @@ mod tests {
             vec![
                 Event::Focus(true),
                 Event::Focus(false),
-                Event::Kitty(5, "ENOENT: image not found".into()),
+                Event::Kitty(4, "ENOENT: image not found".into()),
                 Event::Key('q'),
             ]
         );

@@ -1,6 +1,6 @@
 //! 状態、キーマップ、メインループ。入力とファイル監視はスレッドに分け、mpsc でメインループに集める。
 //! ラスタライズはメインスレッドで行う（mupdf の Document はスレッドをまたげない）。先読みは入力がないときに 1 枚ずつ。
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ const SETTLE: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(100);
 /// キー入力の間に、端末に消された画像を送り直す回数の上限（送り直しが止まらないときの歯止め）
 const MAX_RESEND: u32 = 10;
+/// t=f で書いた PNG を残しておく枚数。端末が読み終える前に消さないよう、すぐには消さずに古いものから消す
+const FILES: usize = 16;
 
 enum Msg {
     Input(Event),
@@ -36,7 +38,6 @@ pub enum Action {
     Screens(i64),
     Pages(i64),
     Pan(i64),
-    Top,
     Bottom,
     Page(usize),
     Zoom(i32),
@@ -70,7 +71,7 @@ impl Keys {
         let count = self.count.take();
         let n = count.unwrap_or(1) as i64;
         if std::mem::take(&mut self.g) {
-            return (c == 'g').then(|| count.map_or(Action::Top, Action::Page));
+            return (c == 'g').then(|| Action::Page(count.unwrap_or(1)));
         }
         Some(match c {
             'j' => Action::Lines(n),
@@ -147,13 +148,11 @@ impl Jumps {
     }
 }
 
-/// 端末に送った画像。epoch と (w, h) がいまのものと違えば古い。(aw, ah) は実際の画素数
+/// 端末に送った画像。epoch がいまのものと違えば古い。(w, h) は PNG の画素数
 struct Img {
     epoch: u32,
     w: u32,
     h: u32,
-    aw: u32,
-    ah: u32,
 }
 
 struct App {
@@ -169,12 +168,12 @@ struct App {
     /// 横移動（ビューの中央からのずれ, px）。ページがビューより広いときだけ動く
     pan: i64,
     dark: bool,
-    /// 再読み込み・色反転・Ctrl-L で増やし、送った画像を古いものにする
+    /// 再読み込み・倍率の変更・色反転・Ctrl-L で増やし、送った画像を古いものにする
     epoch: u32,
     imgs: HashMap<usize, Img>,
     placed: Vec<usize>,
     /// 先読みするページ（近い順）
-    todo: Vec<usize>,
+    todo: VecDeque<usize>,
     keys: Keys,
     jumps: Jumps,
     msg: String,
@@ -183,6 +182,8 @@ struct App {
     dirty: bool,
     /// t=f のときの PNG の置き場所。None なら t=d（base64 で直送）
     dir: Option<PathBuf>,
+    /// t=f で PNG を書いたページ（古い順、FILES 枚まで）
+    files: VecDeque<usize>,
     /// 前のキー入力から、端末に消された画像を送り直した回数
     lost: u32,
 }
@@ -206,7 +207,7 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
     let dir = if file { Some(image_dir()?) } else { None };
     let zoom = Zoom::Width(1.0);
     let (vw, vh) = view(size, cell);
-    let layout = Layout::new(&doc.sizes, vw, vh, zoom, cfg.graphics.max_width.max(100));
+    let layout = Layout::new(&doc.sizes, vw, vh, zoom, cfg.graphics.max_width);
     let mut app = App {
         name: path.file_name().map_or_else(
             || path.display().to_string(),
@@ -228,7 +229,7 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
         epoch: 0,
         imgs: HashMap::new(),
         placed: Vec::new(),
-        todo: Vec::new(),
+        todo: VecDeque::new(),
         keys: Keys::default(),
         jumps: Jumps::default(),
         msg: String::new(),
@@ -236,6 +237,7 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
         relayout_at: None,
         dirty: true,
         dir,
+        files: VecDeque::new(),
         lost: 0,
     };
     let (tx, rx) = mpsc::channel();
@@ -243,11 +245,7 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
     term::spawn_reader(tx.clone(), Msg::Input);
     spawn_watcher(path.to_path_buf(), tx);
     app.main_loop(&rx);
-    let bye: String = app
-        .imgs
-        .keys()
-        .map(|&p| kitty::delete(kitty::id(p)))
-        .collect();
+    let bye: String = app.imgs.keys().map(|&p| kitty::delete(p)).collect();
     term::write(&bye);
     drop(guard);
     if let Some(d) = &app.dir {
@@ -314,8 +312,11 @@ impl App {
                 }
             }
             self.check_size();
-            if self.relayout_at.is_some_and(|t| t <= Instant::now()) {
-                self.relayout();
+            match self.relayout_at {
+                Some(t) if t <= Instant::now() => self.relayout(),
+                // 落ち着くまでは、前の大きさと倍率で先読みしない
+                Some(_) => self.todo.clear(),
+                None => {}
             }
             if self.dirty {
                 self.draw();
@@ -346,7 +347,7 @@ impl App {
             }
             // フォーカスが戻ったら配置し直す。端末が画像を消していれば ENOENT が返り、送り直す
             Msg::Input(Event::Focus(gained)) => self.dirty |= gained,
-            Msg::Input(Event::Kitty(id, msg)) => self.on_reply(id, &msg),
+            Msg::Input(Event::Kitty(page, msg)) => self.on_reply(page, &msg),
         }
         true
     }
@@ -358,27 +359,16 @@ impl App {
             Action::Lines(n) => self.scroll_by(n * lines * i64::from(self.cell.1)),
             Action::Halves(n) => self.scroll_by(n * vh / 2),
             Action::Screens(n) => self.scroll_by(n * vh),
-            Action::Pages(n) => {
-                for _ in 0..n.unsigned_abs().min(self.doc.sizes.len() as u64) {
-                    let top = if n > 0 {
-                        self.layout.next_top(self.scroll)
-                    } else {
-                        self.layout.prev_top(self.scroll)
-                    };
-                    let Some(top) = top else { break };
-                    self.scroll = top.min(self.layout.max_scroll());
-                }
-            }
+            Action::Pages(n) => self.scroll = self.layout.page_top(self.scroll, n),
             Action::Pan(n) => {
                 let m = self.layout.max_pan();
                 self.pan = (self.pan + n * lines * i64::from(self.cell.0)).clamp(-m, m);
             }
-            Action::Top => self.jump(0),
-            Action::Page(p) => self.jump(p.saturating_sub(1)),
-            Action::Bottom => {
-                self.jumps.record(self.anchor());
-                self.scroll = self.layout.max_scroll();
+            Action::Page(p) => {
+                let page = p.saturating_sub(1);
+                self.jump(self.layout.scroll_to(Anchor { page, y_pt: 0.0 }));
             }
+            Action::Bottom => self.jump(self.layout.max_scroll()),
             Action::Zoom(d) => {
                 let f = match self.zoom {
                     Zoom::Width(f) => f,
@@ -425,10 +415,10 @@ impl App {
         self.layout.anchor(self.scroll)
     }
 
-    /// ページの先頭へ移り、移る前の位置をジャンプ履歴に残す
-    fn jump(&mut self, page: usize) {
+    /// スクロール位置 to へ移り、移る前の位置をジャンプ履歴に残す
+    fn jump(&mut self, to: u32) {
         self.jumps.record(self.anchor());
-        self.scroll = self.layout.scroll_to(Anchor { page, y_pt: 0.0 });
+        self.scroll = to;
     }
 
     /// 拡大・縮小は少し待ってから、まとめて 1 回ラスタライズし直す
@@ -437,9 +427,9 @@ impl App {
         self.relayout_at = Some(Instant::now() + SETTLE);
     }
 
-    /// 文字と画像の配置を消す。`ESC[2J` は画像のデータまで消すので使わない（NOTES.md の c0_kitty_probe）
+    /// 文字と画像の配置を消す（画像のデータは残す）
     fn clear(&mut self) {
-        term::write(&format!("{}\x1b[H\x1b[J", kitty::unplace_all()));
+        term::write(&format!("{}{}", kitty::unplace_all(), term::CLEAR));
         self.placed.clear();
         self.dirty = true;
     }
@@ -455,7 +445,6 @@ impl App {
         }
         // rex split の直後は仮の大きさから実際の大きさに変わる。落ち着くまで待ってから描き直す
         self.clear();
-        self.todo.clear();
         self.relayout_at = Some(Instant::now() + SETTLE);
     }
 
@@ -463,11 +452,18 @@ impl App {
     fn relayout(&mut self) {
         let (a, old) = (self.anchor(), self.layout.scale);
         let (vw, vh) = view(self.size, self.cell);
-        let max_w = self.cfg.graphics.max_width.max(100);
+        let max_w = self.cfg.graphics.max_width;
         self.layout = Layout::new(&self.doc.sizes, vw, vh, self.zoom, max_w);
         self.scroll = self.layout.scroll_to(a);
         let m = self.layout.max_pan();
         self.pan = ((self.pan as f32 * self.layout.scale / old) as i64).clamp(-m, m);
+        if self.layout.scale != old {
+            self.epoch += 1;
+        }
+        // ブロックが広がると拡大の上限が下がる。ステータスと次の +/- が、実際の倍率から始まるように
+        if let Zoom::Width(f) = &mut self.zoom {
+            *f = f.min(self.layout.max_zoom);
+        }
         self.relayout_at = None;
         self.dirty = true;
     }
@@ -487,10 +483,7 @@ impl App {
     }
 
     fn fresh(&self, p: usize) -> bool {
-        match (self.imgs.get(&p), self.layout.pages.get(p)) {
-            (Some(i), Some(b)) => i.epoch == self.epoch && (i.w, i.h) == (b.w, b.h),
-            _ => false,
-        }
+        self.imgs.get(&p).is_some_and(|i| i.epoch == self.epoch)
     }
 
     fn draw(&mut self) {
@@ -519,10 +512,10 @@ impl App {
             .collect();
         for p in drop {
             self.imgs.remove(&p);
-            *out += &kitty::delete(kitty::id(p));
+            *out += &kitty::delete(p);
         }
-        for p in self.placed.iter().filter(|p| !shown.contains(p)) {
-            *out += &kitty::unplace(kitty::id(*p));
+        for &p in self.placed.iter().filter(|p| !shown.contains(p)) {
+            *out += &kitty::unplace(p);
         }
         // 見えているページで、まだ送っていないものと古いものを送ってから配置する（同じ ID は置き換わる）
         for &p in &shown {
@@ -533,13 +526,12 @@ impl App {
                 }
             }
         }
-        for v in &vis {
+        for mut v in vis {
             let Some(img) = self.imgs.get(&v.page) else {
                 continue;
             };
-            let mut v = *v;
-            v.sw = v.sw.min(img.aw.saturating_sub(v.sx));
-            v.sh = v.sh.min(img.ah.saturating_sub(v.sy));
+            v.sw = v.sw.min(img.w.saturating_sub(v.sx));
+            v.sh = v.sh.min(img.h.saturating_sub(v.sy));
             if v.sw > 0 && v.sh > 0 {
                 *out += &kitty::place(&v);
             }
@@ -550,60 +542,60 @@ impl App {
 
     /// 入力がないときに、先読みを 1 枚だけ送る
     fn prefetch(&mut self) {
-        while !self.todo.is_empty() {
-            let p = self.todo.remove(0);
-            if self.fresh(p) {
-                continue;
-            }
-            match self.transmit(p) {
-                Ok(s) => term::write(&s),
-                Err(e) => {
-                    self.msg = format!("p.{} を描けません: {e:#}", p + 1);
-                    self.dirty = true;
-                }
-            }
+        let Some(p) = self.todo.pop_front() else {
             return;
+        };
+        match self.transmit(p) {
+            Ok(s) => term::write(&s),
+            // 描き直すと同じページをまた先読みして失敗し続けるので、ステータスだけ書き直す
+            Err(e) => {
+                self.msg = format!("p.{} を描けません: {e:#}", p + 1);
+                term::write(&self.status());
+            }
         }
     }
 
     /// ラスタライズして、転送する APC を返す
     fn transmit(&mut self, p: usize) -> anyhow::Result<String> {
         let png = self.doc.render(p, self.layout.scale, self.dark)?;
-        let id = kitty::id(p);
         let s = match &self.dir {
             Some(d) => {
                 // 書きかけのファイルを端末に読ませないよう、別名で書いてから置き換える
-                let (tmp, path) = (d.join(format!("{id}.tmp")), d.join(format!("{id}.png")));
+                let (tmp, path) = (d.join(format!("{p}.tmp")), d.join(format!("{p}.png")));
                 std::fs::write(&tmp, &png.data)?;
                 std::fs::rename(&tmp, &path)?;
-                kitty::transmit_file(id, &path)
+                self.files.retain(|&q| q != p);
+                self.files.push_back(p);
+                if self.files.len() > FILES
+                    && let Some(old) = self.files.pop_front()
+                {
+                    let _ = std::fs::remove_file(d.join(format!("{old}.png")));
+                }
+                kitty::transmit_file(p, &path)
             }
-            None => kitty::transmit_direct(id, &png.data),
+            None => kitty::transmit_direct(p, &png.data),
         };
-        let b = self.layout.pages[p];
         let img = Img {
             epoch: self.epoch,
-            w: b.w,
-            h: b.h,
-            aw: png.w,
-            ah: png.h,
+            w: png.w,
+            h: png.h,
         };
         self.imgs.insert(p, img);
         Ok(s)
     }
 
-    fn on_reply(&mut self, id: u32, msg: &str) {
+    fn on_reply(&mut self, page: usize, msg: &str) {
         if msg == "OK" {
             return;
         }
         if !msg.starts_with("ENOENT") {
             // 描き直すと同じエラーが返り続けることがあるので、ステータスだけ書き直す
-            self.msg = format!("画像 {id}: {msg}");
+            self.msg = format!("p.{} の画像: {msg}", page + 1);
             term::write(&self.status());
             return;
         }
         // 端末に消されていた（Rex の画像の保存量の上限など）。次の描画で送り直す
-        if self.imgs.remove(&(id as usize).wrapping_sub(1)).is_some() {
+        if self.imgs.remove(&page).is_some() {
             self.lost += 1;
             if self.lost <= MAX_RESEND {
                 self.dirty = true;
@@ -686,7 +678,7 @@ mod tests {
         assert_eq!(
             feed("ggG12G7gg"),
             vec![
-                Action::Top,
+                Action::Page(1),
                 Action::Bottom,
                 Action::Page(12),
                 Action::Page(7)
