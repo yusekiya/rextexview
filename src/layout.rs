@@ -1,7 +1,8 @@
-//! 連続レイアウト: 全ページを縦に並べた 1 本の帯と、ビューポート・ページの座標の相互変換。純粋関数だけを置く。
+//! 連続レイアウト: 全ページを縦に並べた 1 本の帯と、ビューポート・ページの座標の相互変換、
+//! SyncTeX と MuPDF の座標の変換（CropBox の補正）。純粋関数だけを置く。
 //! 座標は画素（px）。帯の y はいちばん上のページの上端を 0 とする。
 
-use mupdf::Rect;
+use mupdf::{Matrix, Rect};
 
 /// ページの間の余白（px）
 pub const GAP: u32 = 8;
@@ -189,6 +190,16 @@ impl Layout {
         v
     }
 
+    /// ビューの画素 (x, y) にあるページと、ページの中の位置（pt、ページの左上原点）。ページの外（余白、ステータスの行）なら None
+    pub fn point(&self, scroll: u32, pan: i64, x: u32, y: u32) -> Option<(usize, f32, f32)> {
+        let by = scroll + y;
+        let page = self.page_at(by);
+        let p = self.pages[page];
+        let px = i64::from(x) - self.left(p.w, pan);
+        (y < self.view_h && by < p.y + p.h && (0..i64::from(p.w)).contains(&px))
+            .then(|| (page, px as f32 / self.scale, (by - p.y) as f32 / self.scale))
+    }
+
     /// ページ page の矩形 r（pt）の、帯の上の縦の範囲 (上端, 下端)
     pub fn span(&self, page: usize, r: &Rect) -> (u32, u32) {
         let y = self.pages[page].y as f32;
@@ -238,11 +249,83 @@ impl Layout {
     }
 }
 
+/// SyncTeX の座標（bp、用紙 MediaBox の左上原点、y は下向き）から MuPDF のページ座標への行列（CropBox の補正）。
+/// PDF の座標（y は上向き）に直してから、MuPDF のページの変換行列 ctm（CropBox の左上原点。/Rotate を含む）で写す。
+/// 回転のないページでは (CropBox.x0 − MediaBox.x0, MediaBox.y1 − CropBox.y1) を引くのと同じ
+pub fn synctex_matrix(media: Rect, ctm: Matrix) -> Matrix {
+    let mut m = Matrix::new(1.0, 0.0, 0.0, -1.0, media.x0, media.y1);
+    m.concat(ctm);
+    m
+}
+
+/// SyncTeX の矩形を MuPDF のページ座標へ写す（回転したページでは、写した矩形を囲む矩形）
+pub fn from_synctex(r: Rect, m: &Matrix) -> Rect {
+    r.transform(m)
+}
+
+/// from_synctex の逆。MuPDF のページ座標の点を SyncTeX の座標に戻す（逆方向検索）
+pub fn to_synctex(x: f32, y: f32, m: &Matrix) -> (f32, f32) {
+    m.invert().map_or((x, y), |i| i.transform_xy(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const A4: (f32, f32) = (595.28, 841.89);
+
+    #[test]
+    fn point_finds_page_and_position() {
+        // 1000 px 幅に A4 を幅合わせ（scale = 1000 / 595.28）。2 ページ目の上端の 100 px 上から見る
+        let l = Layout::new(&[A4, A4], 1000, 800, Zoom::Width(1.0), 2000);
+        let top = l.pages[1].y - 100;
+        let (p, x, y) = l.point(top, 0, 500, 150).unwrap();
+        assert_eq!(p, 1);
+        assert!((x - 500.0 / l.scale).abs() < 0.01 && (y - 50.0 / l.scale).abs() < 0.01);
+        // 1 ページ目の下端
+        assert_eq!(l.point(top, 0, 0, 0).map(|p| p.0), Some(0));
+        // ページの間の余白と、ステータスの行
+        assert_eq!(l.point(top, 0, 500, 96), None);
+        assert_eq!(l.point(top, 0, 500, 800), None);
+        // 中央に置いた狭いページの左右の外
+        let w = Layout::new(&[A4], 3000, 800, Zoom::Width(1.0), 2000);
+        assert_eq!(w.point(0, 0, 499, 10), None);
+        assert_eq!(w.point(0, 0, 500, 10).map(|p| p.0), Some(0));
+        assert_eq!(w.point(0, 0, 2500, 10), None);
+        // 拡大して右へ寄せたビュー（pan 250）では、ビューの左端がページの 500 px
+        let z = Layout::new(&[A4], 1000, 800, Zoom::Width(1.5), 2000);
+        let (_, x, _) = z.point(0, 250, 0, 0).unwrap();
+        assert!((x - 500.0 / z.scale).abs() < 0.01);
+    }
+
+    #[test]
+    fn synctex_matrix_handles_cropbox_and_rotation() {
+        let near = |a: Rect, b: Rect| {
+            [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1]
+                .iter()
+                .all(|d| d.abs() < 0.01)
+        };
+        let close =
+            |(a, b): (f32, f32), (c, d): (f32, f32)| (a - c).abs() < 0.01 && (b - d).abs() < 0.01;
+        // CropBox が四辺 72 bp 内側（tests/fixtures/cropbox.pdf）。MuPDF の ctm は (x, y) → (x − 72, 769.89 − y)
+        let a4 = Rect::new(0.0, 0.0, 595.28, 841.89);
+        let m = synctex_matrix(a4, Matrix::new(1.0, 0.0, 0.0, -1.0, -72.0, 769.89));
+        let r = from_synctex(Rect::new(144.0, 200.0, 595.0, 210.0), &m);
+        assert!(near(r, Rect::new(72.0, 128.0, 523.0, 138.0)));
+        assert!(close(to_synctex(72.0, 128.0, &m), (144.0, 200.0)));
+        // CropBox がなければずれない（ctm は (x, y) → (x, 841.89 − y)）
+        let m = synctex_matrix(a4, Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 841.89));
+        assert!(close(to_synctex(1.0, 2.0, &m), (1.0, 2.0)));
+        // 時計回りに 90 度回して表示するページ（MediaBox 612 × 792。ctm は (x, y) → (y, x)）。
+        // SyncTeX の (100, 40)〜(110, 50) は PDF の (100, 752)〜(110, 742)、MuPDF の (742, 100)〜(752, 110)
+        let m = synctex_matrix(
+            Rect::new(0.0, 0.0, 612.0, 792.0),
+            Matrix::new(0.0, 1.0, 1.0, 0.0, 0.0, 0.0),
+        );
+        let r = from_synctex(Rect::new(100.0, 40.0, 110.0, 50.0), &m);
+        assert!(near(r, Rect::new(742.0, 100.0, 752.0, 110.0)));
+        assert!(close(to_synctex(747.0, 105.0, &m), (105.0, 45.0)));
+    }
 
     #[test]
     fn fit_width_stacks_pages_with_gap() {

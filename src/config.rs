@@ -1,5 +1,5 @@
 //! `config.toml` の読み込みと既定値。ファイルがなければすべて既定値で動く。
-//! 後のフェーズで使う節（`[open]` `[forward]` `[inverse]`）は、使い始めるフェーズで足す。それまでは読み飛ばす。
+//! 後のフェーズで使う節（`[open]` `[forward]`。Phase 4）は、使い始めるフェーズで足す。それまでは読み飛ばす。
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -10,6 +10,7 @@ use serde::Deserialize;
 pub struct Config {
     pub view: View,
     pub graphics: Graphics,
+    pub inverse: Inverse,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +60,29 @@ impl Default for Graphics {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct Inverse {
+    /// 逆方向 SyncTeX で `sh -c` に渡すコマンド。`{file}` は .tex のパス、`{line}` は行（Inverse::script）
+    pub command: String,
+}
+
+impl Inverse {
+    /// `sh -c` に渡すスクリプト。`{file}` と `{line}` を位置パラメータ `$1` と `$2` にする（値は引数で渡し、パスをシェルに解釈させない）。
+    /// そのため、シングルクオートの中には書けない。既定値のようにダブルクオートの中か、`"{file}"` のように書く
+    pub fn script(&self) -> String {
+        self.command.replace("{file}", "$1").replace("{line}", "$2")
+    }
+}
+
+impl Default for Inverse {
+    fn default() -> Self {
+        Inverse {
+            command: "nvim --headless -c \"VimtexInverseSearch {line} '{file}'\"".into(),
+        }
+    }
+}
+
 /// `$XDG_CONFIG_HOME/rextexview/config.toml`（未設定なら `~/.config/rextexview/config.toml`）
 fn path() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
@@ -95,6 +119,10 @@ mod tests {
         assert_eq!(c.graphics.transfer, Transfer::Auto);
         assert_eq!(c.graphics.max_width, 2000);
         assert_eq!(c.graphics.budget_mb, 100);
+        assert_eq!(
+            c.inverse.script(),
+            r#"nvim --headless -c "VimtexInverseSearch $2 '$1'""#
+        );
     }
 
     #[test]
@@ -107,6 +135,8 @@ mod tests {
         assert_eq!(c.view.scroll_lines, 3);
         assert_eq!(c.graphics.transfer, Transfer::Direct);
         assert_eq!(c.graphics.max_width, 2000);
+        let i = parse("[inverse]\ncommand = \"code -g {file}:{line}\"\n").unwrap();
+        assert_eq!(i.inverse.command, "code -g {file}:{line}");
     }
 
     #[test]

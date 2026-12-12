@@ -1,17 +1,20 @@
-//! 状態、キーマップ、メインループ。入力とファイル監視はスレッドに分け、mpsc でメインループに集める。
+//! 状態、キーマップ、メインループ。入力・ファイル監視・ソケットはスレッドに分け、mpsc でメインループに集める。
 //! ラスタライズはメインスレッドで行う（mupdf の Document はスレッドをまたげない）。先読みは入力がないときに 1 枚ずつ。
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use serde_json::{Value, json};
 
 use crate::config::{Config, Transfer};
-use crate::doc::{Doc, Hit, Rect};
-use crate::layout::{Anchor, Layout, Zoom};
+use crate::doc::{self, Doc, Hit, Rect, Tint};
+use crate::ipc::{self, Call};
+use crate::layout::{self, Anchor, Layout, Zoom};
 use crate::term::{self, Event, Size};
-use crate::{kitty, rex};
+use crate::{kitty, rex, synctex};
 
 /// 見えているページの前後に先読みする枚数（片側の上限。実際の枚数は graphics.budget_mb で決まる）
 const AHEAD: usize = 2;
@@ -23,11 +26,17 @@ const POLL: Duration = Duration::from_millis(100);
 const MAX_RESEND: u32 = 10;
 /// t=f で書いた PNG を残しておく枚数。端末が読み終える前に消さないよう、すぐには消さずに古いものから消す
 const FILES: usize = 16;
+/// 順方向 SyncTeX の強調を出しておく時間
+const FLASH: Duration = Duration::from_secs(2);
 
 enum Msg {
     Input(Event),
     /// PDF が書き換わった（ファイル監視のスレッドから）
     Changed,
+    /// ソケット API の要求（ソケットのスレッドから）。結果を送り返す
+    Call(Call, ipc::Reply),
+    /// ステータスに出す知らせ（逆方向のコマンドを待つスレッドから）
+    Note(String),
 }
 
 /// キー操作の結果。数値プレフィックスは n に入る。
@@ -54,6 +63,8 @@ pub enum Action {
     Next(i64),
     /// 検索の強調を隠す（Esc。`n` / `N` でまた出す）
     Unmark,
+    /// 逆方向 SyncTeX（`gs` / Enter）
+    Inverse,
     Quit,
 }
 
@@ -77,7 +88,11 @@ impl Keys {
         let count = self.count.take();
         let n = count.unwrap_or(1) as i64;
         if std::mem::take(&mut self.g) {
-            return (c == 'g').then(|| Action::Page(count.unwrap_or(1)));
+            return match c {
+                'g' => Some(Action::Page(count.unwrap_or(1))),
+                's' => Some(Action::Inverse),
+                _ => None,
+            };
         }
         Some(match c {
             'j' => Action::Lines(n),
@@ -109,7 +124,8 @@ impl Keys {
             '\x0f' => Action::Back(n as usize),  // Ctrl-o
             '\t' => Action::Forward(n as usize), // Ctrl-i
             '\x0c' => Action::Redraw,            // Ctrl-l
-            'q' | '\x03' => Action::Quit,        // Ctrl-c
+            '\r' => Action::Inverse,
+            'q' | '\x03' => Action::Quit, // Ctrl-c
             '\x1b' if count.is_none() => Action::Unmark,
             _ => return None, // 入力途中の Esc など。待ちを捨てる
         })
@@ -122,7 +138,7 @@ impl Keys {
     }
 }
 
-/// ジャンプ履歴（`G`・`gg`・`{N}G`・検索で記録。Phase 3 で SyncTeX も記録する）
+/// ジャンプ履歴（`G`・`gg`・`{N}G`・検索・順方向 SyncTeX で記録）
 #[derive(Default)]
 pub struct Jumps {
     list: Vec<Anchor>,
@@ -187,7 +203,7 @@ struct Search {
 /// 強調が変わったページだけが古くなり、エントリは残るので、端末の画像を追える。(w, h) は PNG の画素数
 struct Img {
     epoch: u32,
-    marks: Vec<(Rect, bool)>,
+    marks: Vec<(Rect, Tint)>,
     w: u32,
     h: u32,
 }
@@ -214,6 +230,10 @@ struct App {
     keys: Keys,
     jumps: Jumps,
     search: Search,
+    /// 順方向 SyncTeX で強調している (ページ, 矩形, 消す時刻)
+    sync: Option<(usize, Vec<Rect>, Instant)>,
+    /// .synctex.gz のあるディレクトリ（`open --synctex-dir`）
+    synctex_dir: Option<PathBuf>,
     /// 検索語の入力中なら Some（後方か, 打った文字）
     prompt: Option<(bool, String)>,
     msg: String,
@@ -228,6 +248,8 @@ struct App {
     files: VecDeque<usize>,
     /// 前のキー入力から、端末に消された画像を送り直した回数
     lost: u32,
+    /// 逆方向のコマンドを待つスレッドに渡す
+    tx: Sender<Msg>,
 }
 
 /// 画像を置く範囲（最下行のステータスを除く）の画素数
@@ -235,7 +257,12 @@ fn view(size: Size, cell: (u32, u32)) -> (u32, u32) {
     (size.cols * cell.0, size.rows.saturating_sub(1) * cell.1)
 }
 
-pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
+pub fn run(
+    cfg: Config,
+    path: &Path,
+    page: usize,
+    synctex_dir: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let doc = Doc::open(path, false).with_context(|| path.display().to_string())?;
     let size = Size::now().context("端末の大きさを取れません")?;
     let cell = size.cell().context(
@@ -250,6 +277,13 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
     let zoom = Zoom::Width(1.0);
     let (vw, vh) = view(size, cell);
     let layout = Layout::new(&doc.sizes, vw, vh, zoom, cfg.graphics.max_width);
+    let (tx, rx) = mpsc::channel();
+    // ソケットを作れなくても（同じ PDF のビューワが動いているなど）、ビューワとしては動く
+    let server = ipc::serve(path, tx.clone(), Msg::Call);
+    let msg = match &server {
+        Ok(_) => String::new(),
+        Err(e) => format!("順方向検索を受けられません: {e:#}"),
+    };
     let mut app = App {
         name: path.file_name().map_or_else(
             || path.display().to_string(),
@@ -275,8 +309,10 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
         keys: Keys::default(),
         jumps: Jumps::default(),
         search: Search::default(),
+        sync: None,
+        synctex_dir,
         prompt: None,
-        msg: String::new(),
+        msg,
         reloads: 0,
         relayout_at: None,
         dirty: true,
@@ -284,8 +320,8 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
         dir,
         files: VecDeque::new(),
         lost: 0,
+        tx: tx.clone(),
     };
-    let (tx, rx) = mpsc::channel();
     let guard = term::Guard::enter()?;
     term::spawn_reader(tx.clone(), Msg::Input);
     spawn_watcher(path.to_path_buf(), tx);
@@ -299,10 +335,10 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// t=f で渡す PNG の置き場所。ほかのユーザーから読めないように 0700 で作る
+/// t=f で渡す PNG の置き場所 `rextexview-<uid>/<pid>`。ほかのユーザーから読めないように 0700 で作る
 fn image_dir() -> anyhow::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    let d = std::env::temp_dir().join(format!("rextexview-{}", std::process::id()));
+    let d = ipc::private_dir()?.join(std::process::id().to_string());
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -311,15 +347,53 @@ fn image_dir() -> anyhow::Result<PathBuf> {
     Ok(d)
 }
 
+/// 逆方向のコマンド（Inverse::script）を `sh -c` で実行し、.tex のパスと行を位置パラメータ $1 と $2 で渡す（パスをシェルに解釈させない）。
+/// 別のスレッドで終わるのを待ち、失敗したら stderr を、10 秒で終わらなければ止めて（`nvim --headless` はコマンドが失敗すると終わらない）、
+/// ステータスで知らせる。画面を崩さないよう、標準出力はつながない
+fn spawn_inverse(script: String, file: PathBuf, line: u32, tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let note = |s: String| drop(tx.send(Msg::Note(s)));
+        let child = Command::new("sh")
+            .args(["-c", &script, "rextexview"])
+            .arg(&file)
+            .arg(line.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => return note(format!("逆方向のコマンドを実行できません: {e}")),
+        };
+        for _ in 0..100 {
+            match child.try_wait() {
+                Ok(Some(st)) if st.success() => return,
+                Ok(Some(st)) => {
+                    let out = child
+                        .wait_with_output()
+                        .map(|o| o.stderr)
+                        .unwrap_or_default();
+                    let err = String::from_utf8_lossy(&out);
+                    return note(format!(
+                        "逆方向のコマンドが失敗しました（{st}）: {}",
+                        err.trim()
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => return,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        note("逆方向のコマンドが 10 秒で終わらないので止めました".into());
+    });
+}
+
 /// PDF の mtime と大きさを 250 ms ごとに見る。変わったあと 2 回続けて同じになったら知らせる
 /// （latexmk が書き込んでいる途中で読まないため。読んだ側でも末尾の %%EOF を確かめる）
 fn spawn_watcher(path: PathBuf, tx: Sender<Msg>) {
     std::thread::spawn(move || {
-        let stat = || {
-            std::fs::metadata(&path)
-                .ok()
-                .map(|m| (m.modified().ok(), m.len()))
-        };
+        let stat = || doc::stamp(&path);
         let (mut prev, mut seen) = (stat(), stat());
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -357,6 +431,10 @@ impl App {
                 }
             }
             self.check_size();
+            if self.sync.as_ref().is_some_and(|s| s.2 <= Instant::now()) {
+                self.sync = None;
+                self.dirty = true;
+            }
             match self.relayout_at {
                 Some(t) if t <= Instant::now() => self.relayout(),
                 // 落ち着くまでは、前の大きさと倍率で先読みしない
@@ -377,7 +455,25 @@ impl App {
     /// false を返したら終了
     fn handle(&mut self, m: Msg) -> bool {
         match m {
-            Msg::Changed => self.reload(),
+            // 順方向の前に読み直していれば、同じ内容をもう一度読まない
+            Msg::Changed if doc::stamp(&self.path) == self.doc.stamp => {}
+            Msg::Changed => _ = self.reload(),
+            Msg::Call(c, reply) => {
+                let r = self.call(c).map_err(|e| {
+                    self.msg = format!("{e:#}");
+                    self.msg.clone()
+                });
+                let _ = reply.send(r);
+                self.dirty = true;
+            }
+            Msg::Note(s) => {
+                self.msg = s;
+                self.status_dirty = true;
+            }
+            Msg::Input(Event::Click(x, y)) => {
+                self.lost = 0;
+                self.inverse(self.layout.point(self.scroll, self.pan, x, y));
+            }
             Msg::Input(Event::Key(c)) => {
                 self.lost = 0;
                 if self.prompt.is_some() {
@@ -433,10 +529,7 @@ impl App {
             }
             Action::Bottom => self.jump(self.layout.max_scroll()),
             Action::Zoom(d) => {
-                let f = match self.zoom {
-                    Zoom::Width(f) => f,
-                    Zoom::Page => self.layout.fit_page,
-                };
+                let f = self.zoom_f();
                 let g = (f + 0.1 * d as f32).clamp(0.1, self.layout.max_zoom);
                 if d > 0 && g <= f {
                     let w = self.cfg.graphics.max_width;
@@ -450,7 +543,7 @@ impl App {
                 self.dark = !self.dark;
                 self.epoch += 1;
             }
-            Action::Reload => self.reload(),
+            Action::Reload => _ = self.reload(),
             Action::Back(n) => {
                 if let Some(a) = self.jumps.back(self.anchor(), n) {
                     self.scroll = self.layout.scroll_to(a);
@@ -467,6 +560,22 @@ impl App {
             }
             Action::Next(n) => self.next(n),
             Action::Unmark => self.search.hidden = true,
+            Action::Inverse => {
+                // 出している検索の一致が見えていればその位置、なければビューの中央
+                let s = &self.search;
+                let hit = s.cur.map(|i| &s.hits[i]);
+                let at = match hit.filter(|h| !s.hidden && self.shown(h)) {
+                    Some(h) => {
+                        let r = h.rects[0];
+                        Some((h.page, (r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0))
+                    }
+                    None => {
+                        let (w, h) = (self.layout.view_w, self.layout.view_h);
+                        self.layout.point(self.scroll, self.pan, w / 2, h / 2)
+                    }
+                };
+                self.inverse(at);
+            }
             Action::Prompt(_) | Action::Quit => {}
         }
     }
@@ -517,12 +626,14 @@ impl App {
     /// 見えていなければビューの上端から数える。一致が見えていればスクロールしない
     fn next(&mut self, n: i64) {
         let s = &self.search;
-        let (top, bot) = (self.scroll, self.scroll + self.layout.view_h);
-        let span = |i: usize| self.layout.span(s.hits[i].page, &s.hits[i].rects[0]);
-        let cur = s.cur.filter(|&i| span(i).0 < bot && span(i).1 > top);
-        let tops: Vec<u32> = (0..s.hits.len()).map(|i| span(i).0).collect();
+        let cur = s.cur.filter(|&i| self.shown(&s.hits[i]));
+        let tops: Vec<u32> = s
+            .hits
+            .iter()
+            .map(|h| self.layout.span(h.page, &h.rects[0]).0)
+            .collect();
         let n = if s.back { -n } else { n };
-        let Some((i, wrapped)) = next_hit(&tops, cur, top, n) else {
+        let Some((i, wrapped)) = next_hit(&tops, cur, self.scroll, n) else {
             if !s.query.is_empty() {
                 self.msg = format!("見つかりません: {}", s.query);
             }
@@ -531,11 +642,7 @@ impl App {
         let (page, r) = (s.hits[i].page, s.hits[i].rects[0]);
         self.search.cur = Some(i);
         self.search.hidden = false;
-        let (scroll, pan) = self.layout.reveal(self.scroll, self.pan, page, &r);
-        if scroll != self.scroll {
-            self.jump(scroll);
-        }
-        self.pan = pan;
+        self.reveal(page, &r);
         if wrapped {
             self.msg = if n < 0 {
                 "先頭から末尾へ折り返しました"
@@ -546,15 +653,121 @@ impl App {
         }
     }
 
-    /// ページ p に描く強調（矩形, 濃いか）。検索の一致を淡く、いまの一致を濃く
-    fn marks(&self, p: usize) -> Vec<(Rect, bool)> {
+    /// 一致（の 1 つ目の矩形）が少しでもビューに見えているか
+    fn shown(&self, h: &Hit) -> bool {
+        let (top, bot) = self.layout.span(h.page, &h.rects[0]);
+        top < self.scroll + self.layout.view_h && bot > self.scroll
+    }
+
+    /// ページ page の矩形 r が見えるようにスクロールし（Layout::reveal）、スクロールしたらジャンプ履歴に残す
+    fn reveal(&mut self, page: usize, r: &Rect) {
+        let (scroll, pan) = self.layout.reveal(self.scroll, self.pan, page, r);
+        if scroll != self.scroll {
+            self.jump(scroll);
+        }
+        self.pan = pan;
+    }
+
+    /// ページ p に描く強調（矩形, 色）。検索の一致を淡く、いまの一致を濃く。順方向 SyncTeX の行
+    fn marks(&self, p: usize) -> Vec<(Rect, Tint)> {
         let s = &self.search;
         let i0 = s.hits.partition_point(|h| h.page < p);
         let i1 = s.hits.partition_point(|h| h.page <= p);
+        let tint = |i| if s.cur == Some(i) { doc::CUR } else { doc::HIT };
+        let sync = self.sync.iter().filter(|f| f.0 == p);
         (i0..i1)
             .filter(|_| !s.hidden) // Esc で隠しているときは描かない
-            .flat_map(|i| s.hits[i].rects.iter().map(move |&r| (r, s.cur == Some(i))))
+            .flat_map(|i| s.hits[i].rects.iter().map(move |&r| (r, tint(i))))
+            .chain(sync.flat_map(|f| f.1.iter().map(|&r| (r, doc::SYNC))))
             .collect()
+    }
+
+    /// 順方向 SyncTeX: .tex の line 行にあたる矩形を FLASH の間だけ強調し、見えていなければスクロールする
+    fn forward(&mut self, tex: &str, line: u32, col: u32) -> anyhow::Result<Value> {
+        // コンパイルの直後は、ファイルの監視が落ち着くのを待たずに新しい PDF を読む（SyncTeX はもう新しい PDF の位置を返す）
+        if doc::stamp(&self.path) != self.doc.stamp {
+            _ = self.reload();
+        }
+        let all = synctex::view(tex, line, col, &self.path, self.synctex_dir.as_deref())?;
+        let sizes = &self.doc.sizes;
+        let (page, rects) = synctex::pick(&all, |p| sizes.get(p).map_or(0.0, |s| s.1))
+            .filter(|(p, _)| *p < sizes.len())
+            .with_context(|| format!("SyncTeX の結果がありません: {tex}:{line}"))?;
+        let m = self.doc.synctex_matrix(page);
+        let rects: Vec<Rect> = rects
+            .into_iter()
+            .map(|r| layout::from_synctex(r, &m))
+            .collect();
+        self.reveal(page, &rects.iter().fold(rects[0], |a, r| a.union(r)));
+        let boxes: Vec<[f32; 4]> = rects.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect();
+        self.sync = Some((page, rects, Instant::now() + FLASH));
+        Ok(json!({ "page": page + 1, "rects": boxes }))
+    }
+
+    /// 逆方向 SyncTeX: (ページ, x, y)（pt）にある .tex の行を、inverse.command でエディタに開かせる。None はページの外
+    fn inverse(&mut self, at: Option<(usize, f32, f32)>) {
+        self.status_dirty = true;
+        let Some((page, x, y)) = at else {
+            self.msg = "ページの外です".into();
+            return;
+        };
+        let (x, y) = layout::to_synctex(x, y, &self.doc.synctex_matrix(page));
+        match synctex::edit(page, x, y, &self.path, self.synctex_dir.as_deref()) {
+            Ok((file, line)) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                self.msg = format!("逆方向: {name}:{line}");
+                spawn_inverse(self.cfg.inverse.script(), file, line, self.tx.clone());
+            }
+            Err(e) => self.msg = format!("逆方向: {e:#}"),
+        }
+    }
+
+    /// ソケット API の要求を実行する
+    fn call(&mut self, c: Call) -> anyhow::Result<Value> {
+        let n = self.doc.sizes.len();
+        Ok(match c {
+            Call::Info {} => {
+                let dir = self.synctex_dir.as_deref();
+                json!({
+                    "pdf": std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone()).to_string_lossy(),
+                    "page": self.page() + 1,
+                    "pages": n,
+                    "zoom": self.zoom_f(),
+                    "dark": self.dark,
+                    "block_id": rex::block(),
+                    "origin_block": null, // Phase 4（--origin-block と、forward を送ってきたブロック）
+                    "synctex": synctex::available(&self.path, dir),
+                })
+            }
+            Call::GotoPage { page } => {
+                self.act(Action::Page(page));
+                json!({ "page": page.clamp(1, n) })
+            }
+            Call::ForwardSearch { tex, line, col } => self.forward(&tex, line, col)?,
+            Call::Search { query, backward } => {
+                self.find(query, backward);
+                let s = &self.search;
+                let cur = s.cur.map(|i| (i + 1, s.hits[i].page + 1));
+                json!({ "matches": s.hits.len(), "current": cur.map(|c| c.0), "page": cur.map(|c| c.1) })
+            }
+            Call::Reload {} => {
+                self.reload()?;
+                json!({})
+            }
+        })
+    }
+
+    /// 現在ページ（ビューの縦の中央を含むページ、0 始まり）
+    fn page(&self) -> usize {
+        self.layout.page_at(self.scroll + self.layout.view_h / 2)
+    }
+
+    /// 幅合わせを 1 とした倍率
+    fn zoom_f(&self) -> f32 {
+        match self.zoom {
+            Zoom::Width(f) => f,
+            Zoom::Page => self.layout.fit_page,
+        }
     }
 
     fn scroll_by(&mut self, d: i64) {
@@ -619,23 +832,22 @@ impl App {
         self.dirty = true;
     }
 
-    fn reload(&mut self) {
-        match Doc::open(&self.path, true) {
-            Ok(doc) => {
-                self.doc = doc;
-                self.epoch += 1;
-                // 一致の位置が変わるので検索し直す。いまの一致は分からなくなる
-                if !self.search.query.is_empty() {
-                    self.search.hits = self.doc.search(&self.search.query);
-                    self.search.cur = None;
-                }
-                self.reloads += 1;
-                self.relayout();
-                self.msg = format!("再読み込み（{} 回目）", self.reloads);
-            }
-            Err(e) => self.msg = format!("再読み込みできません: {e:#}"),
-        }
+    fn reload(&mut self) -> anyhow::Result<()> {
         self.dirty = true;
+        let doc = Doc::open(&self.path, true)
+            .context("再読み込みできません")
+            .inspect_err(|e| self.msg = format!("{e:#}"))?;
+        self.doc = doc;
+        self.epoch += 1;
+        // 一致の位置が変わるので検索し直す。いまの一致は分からなくなる
+        if !self.search.query.is_empty() {
+            self.search.hits = self.doc.search(&self.search.query);
+            self.search.cur = None;
+        }
+        self.reloads += 1;
+        self.relayout();
+        self.msg = format!("再読み込み（{} 回目）", self.reloads);
+        Ok(())
     }
 
     fn fresh(&self, p: usize) -> bool {
@@ -775,7 +987,7 @@ impl App {
             let (s, _) = term::fit(&format!("{}{q}", slash(*back)), cols);
             return format!("\x1b[{row};1H\x1b[2K{s}\x1b[?25h");
         }
-        let cur = self.layout.page_at(self.scroll + self.layout.view_h / 2) + 1;
+        let cur = self.page() + 1;
         let zoom = match self.zoom {
             Zoom::Page => "全体".to_string(),
             Zoom::Width(f) if (f - 1.0).abs() < 0.001 => "幅合わせ".to_string(),
@@ -908,6 +1120,8 @@ mod tests {
         assert_eq!(feed("g\x1bj"), vec![Action::Lines(1)]);
         // 入力途中でなければ、Esc は検索の強調を隠す
         assert_eq!(feed("\x1bj"), vec![Action::Unmark, Action::Lines(1)]);
+        // gs と Enter は逆方向 SyncTeX（数値プレフィックスは捨てる）
+        assert_eq!(feed("gs\r3gs"), vec![Action::Inverse; 3]);
     }
 
     #[test]

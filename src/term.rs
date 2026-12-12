@@ -12,6 +12,8 @@ pub enum Event {
     Key(char),
     /// ホイール。上が -1、下が +1
     Wheel(i32),
+    /// 左ボタンを押した位置（画素、0 始まり。SGR-Pixels 1016）
+    Click(u32, u32),
     /// フォーカスを得た（true）、失った（false）
     Focus(bool),
     /// Kitty graphics の応答（ページ, メッセージ）
@@ -189,16 +191,21 @@ pub fn parse(buf: &[u8], evs: &mut Vec<Event>) -> usize {
 }
 
 /// ESC [ の後ろ（終端文字を含む）。SGR マウスは `< ボタン ; x ; y M`（押す）/ `m`（離す）で、
-/// 修飾キー（4, 8, 16）を除いて 64 / 65 がホイール
+/// 修飾キー（4, 8, 16）を除いて 0 が左ボタン、64 / 65 がホイール。離す・ドラッグ（+32）・ほかのボタンは捨てる
 fn csi(s: &str, evs: &mut Vec<Event>) {
-    let button = s
+    let mouse: Option<Vec<u32>> = s
         .strip_prefix('<')
-        .and_then(|b| b.strip_suffix('M')?.split(';').next()?.parse::<u32>().ok());
-    evs.extend(match (s, button.map(|b| b & !0b11100)) {
+        .and_then(|b| b.strip_suffix('M'))
+        .map(|b| b.split(';').filter_map(|n| n.parse().ok()).collect());
+    evs.extend(match (s, mouse.as_deref()) {
         ("I", _) => Some(Event::Focus(true)),
         ("O", _) => Some(Event::Focus(false)),
-        (_, Some(64)) => Some(Event::Wheel(-1)),
-        (_, Some(65)) => Some(Event::Wheel(1)),
+        (_, Some(&[b, x, y])) => match b & !0b11100 {
+            0 => Some(Event::Click(x, y)),
+            64 => Some(Event::Wheel(-1)),
+            65 => Some(Event::Wheel(1)),
+            _ => None,
+        },
         _ => s.strip_suffix('u').and_then(key_u).map(Event::Key),
     });
 }
@@ -279,9 +286,19 @@ mod tests {
         // Rex の SGR-Pixels は 0 始まり。座標 0 でも落ちない
         let (e, n) = run(b"\x1b[<64;0;0M\x1b[<65;436;129M\x1b[<0;10;10M\x1b[<0;10;10m");
         assert_eq!(n, 46);
-        assert_eq!(e, vec![Event::Wheel(-1), Event::Wheel(1)]);
+        assert_eq!(
+            e,
+            vec![Event::Wheel(-1), Event::Wheel(1), Event::Click(10, 10)]
+        );
         // Shift 付きのホイールも同じ
         assert_eq!(run(b"\x1b[<69;1;1M").0, vec![Event::Wheel(1)]);
+    }
+
+    #[test]
+    fn sgr_mouse_left_press_is_a_click() {
+        // 左端・上端の 0 と、Ctrl 付きの押す。右ボタン（2）、ドラッグ（32）、離す（m）は捨てる
+        let (e, _) = run(b"\x1b[<0;0;0M\x1b[<16;5;7M\x1b[<2;1;1M\x1b[<32;3;3M\x1b[<0;3;3m");
+        assert_eq!(e, vec![Event::Click(0, 0), Event::Click(5, 7)]);
     }
 
     #[test]

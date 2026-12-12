@@ -12,9 +12,5 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
 serde = { version = "1", features = ["derive"] }
-toml = "0.9"
-
-# serde_json は examples（c6）だけが使う。Phase 3 で ipc.rs が使い始めたら [dependencies] へ移す
-# （[dependencies] に置くと、本体で使っていない間は cargo が警告する）。
-[dev-dependencies]
 serde_json = "1"
+toml = "0.9"
