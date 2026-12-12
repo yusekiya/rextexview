@@ -85,9 +85,10 @@ impl Guard {
             prev(info);
         }));
         // 代替画面、カーソルを隠す、自動折り返しをやめる（最下行からはみ出して画面がずれないように）、
-        // マウス（押す・離す 1000、SGR 1006、画素座標 1016）、フォーカスの出入り（1004）
+        // マウス（押す・離す 1000、SGR 1006、画素座標 1016）、フォーカスの出入り（1004）、
+        // Kitty のキーボード拡張（CSI > 1 u。Rex は従来の送り方では Ctrl-i を送らないため）
         write(&format!(
-            "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1016h\x1b[?1004h{CLEAR}"
+            "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1016h\x1b[?1004h\x1b[>1u{CLEAR}"
         ));
         Ok(Guard)
     }
@@ -95,7 +96,7 @@ impl Guard {
 
 fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
-        write("\x1b[?1004l\x1b[?1016l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l");
+        write("\x1b[<u\x1b[?1004l\x1b[?1016l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b[?1049l");
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
@@ -198,8 +199,27 @@ fn csi(s: &str, evs: &mut Vec<Event>) {
         ("O", _) => Some(Event::Focus(false)),
         (_, Some(64)) => Some(Event::Wheel(-1)),
         (_, Some(65)) => Some(Event::Wheel(1)),
-        _ => None,
+        _ => s.strip_suffix('u').and_then(key_u).map(Event::Key),
     });
+}
+
+/// Kitty のキーボード拡張のキー `コード[;修飾]`（u の前）を、従来の送り方と同じ文字にする（Ctrl-i → Tab、Ctrl-[ と Esc → ESC など）。
+/// 修飾なしと、Ctrl + 英字・`@ [ \ ] ^ _` だけを扱い、ほかは捨てる。修飾の Caps Lock（64）と Num Lock（128）は見ない
+fn key_u(s: &str) -> Option<char> {
+    let (code, mods) = s.split_once(';').unwrap_or((s, "1"));
+    let code: u32 = code.split(':').next()?.parse().ok()?;
+    let mods = mods
+        .split(':')
+        .next()?
+        .parse::<u32>()
+        .ok()?
+        .saturating_sub(1)
+        & !0b1100_0000;
+    match mods {
+        0 => char::from_u32(code),
+        4 if matches!(code, 0x40..=0x5f | 0x61..=0x7a) => char::from_u32(code & 0x1f),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -223,6 +243,26 @@ mod tests {
                 Event::Key('\x04'),
                 Event::Key(' '),
                 Event::Key('G')
+            ]
+        );
+    }
+
+    #[test]
+    fn kitty_keyboard_keys_become_legacy_chars() {
+        // Ctrl-i, Esc, Ctrl-o, Ctrl-c（Num Lock つき）, Alt-i（捨てる）, 修飾なしの j, 照会の応答（捨てる）, Ctrl-[
+        let (e, n) = run(
+            b"\x1b[105;5u\x1b[27u\x1b[111;5u\x1b[99;133u\x1b[105;3u\x1b[106u\x1b[?1u\x1b[91;5u",
+        );
+        assert_eq!(n, 56);
+        assert_eq!(
+            e,
+            vec![
+                Event::Key('\t'),
+                Event::Key('\x1b'),
+                Event::Key('\x0f'),
+                Event::Key('\x03'),
+                Event::Key('j'),
+                Event::Key('\x1b')
             ]
         );
     }
