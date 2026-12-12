@@ -372,6 +372,7 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
 fn image_dir() -> anyhow::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let d = ipc::private_dir()?.join(std::process::id().to_string());
+    ipc::sweep();
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)

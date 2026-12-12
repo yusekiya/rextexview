@@ -20,6 +20,8 @@ const WAIT: Duration = Duration::from_secs(10);
 unsafe extern "C" {
     /// libc の getuid（std がリンクしている libc を使う。クレートは足さない）
     safe fn getuid() -> u32;
+    /// libc の kill。sig = 0 なら送らずに、プロセスがあるかだけを確かめる
+    safe fn kill(pid: i32, sig: i32) -> i32;
 }
 
 /// メインループが要求の結果（失敗なら知らせる文）を送り返す口
@@ -90,6 +92,19 @@ pub fn private_dir() -> anyhow::Result<PathBuf> {
         .with_context(|| format!("{} を作れません", d.display()))?;
     check(&d)?;
     Ok(d)
+}
+
+/// 強制終了した（ブロックを閉じた、Rex を再起動した）ビューワが残した画像の置き場所 `<pid>/` を消す。
+/// 消すのは、その pid のプロセスがもうない（`kill(pid, 0)` が ESRCH）ものだけ。private_dir で確かめてから呼ぶ
+pub fn sweep() {
+    for e in std::fs::read_dir(base()).into_iter().flatten().flatten() {
+        let pid = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok());
+        // ESRCH は macOS と Linux で 3。0 以下の pid はプロセスグループや全プロセスを指すので見ない
+        let gone = pid.is_some_and(|p| p > 0 && kill(p, 0) != 0);
+        if gone && std::io::Error::last_os_error().raw_os_error() == Some(3) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// ソケットの名前 `<PDF の実パスの FNV-1a>.sock`
