@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 
 use crate::config::{Config, Transfer};
-use crate::doc::Doc;
+use crate::doc::{Doc, Hit, Rect};
 use crate::layout::{Anchor, Layout, Zoom};
 use crate::term::{self, Event, Size};
 use crate::{kitty, rex};
@@ -48,6 +48,10 @@ pub enum Action {
     Back(usize),
     Forward(usize),
     Redraw,
+    /// 検索語の入力を始める（true は後方 `?`）
+    Prompt(bool),
+    /// n 個先（負なら前）の一致へ
+    Next(i64),
     Quit,
 }
 
@@ -96,6 +100,10 @@ impl Keys {
             'z' => Action::FitPage,
             'i' => Action::Dark,
             'r' => Action::Reload,
+            '/' => Action::Prompt(false),
+            '?' => Action::Prompt(true),
+            'n' => Action::Next(n),
+            'N' => Action::Next(-n),
             '\x0f' => Action::Back(n as usize),  // Ctrl-o
             '\t' => Action::Forward(n as usize), // Ctrl-i
             '\x0c' => Action::Redraw,            // Ctrl-l
@@ -111,7 +119,7 @@ impl Keys {
     }
 }
 
-/// ジャンプ履歴（`G`・`gg`・`{N}G` で記録。Phase 2・3 で検索と SyncTeX も記録する）
+/// ジャンプ履歴（`G`・`gg`・`{N}G`・検索で記録。Phase 3 で SyncTeX も記録する）
 #[derive(Default)]
 pub struct Jumps {
     list: Vec<Anchor>,
@@ -148,9 +156,33 @@ impl Jumps {
     }
 }
 
-/// 端末に送った画像。epoch がいまのものと違えば古い。(w, h) は PNG の画素数
+/// 検索で移る先の一致の番号と、端で折り返したか。`tops` は各一致の上端（帯の y、文書の順）。
+/// いまの一致 `cur` があればそこから、なければビューの上端 `from` から数えて、n 個先（負なら前）。
+/// cur がないとき、前方の 1 個目は from より下の最初、後方の 1 個目は上の最後。一致がなければ None
+pub fn next_hit(tops: &[u32], cur: Option<usize>, from: u32, n: i64) -> Option<(usize, bool)> {
+    let len = tops.len() as i64;
+    let t = n + match cur {
+        Some(c) => c as i64,
+        None if n > 0 => tops.iter().position(|&y| y >= from).unwrap_or(tops.len()) as i64 - 1,
+        None => tops.iter().rposition(|&y| y < from).map_or(0, |i| i + 1) as i64,
+    };
+    (len > 0).then(|| (t.rem_euclid(len) as usize, !(0..len).contains(&t)))
+}
+
+/// 検索の状態。hits は文書の順で、cur はいまの一致の番号
+#[derive(Default)]
+struct Search {
+    query: String,
+    back: bool,
+    hits: Vec<Hit>,
+    cur: Option<usize>,
+}
+
+/// 端末に送った画像。epoch がいまのものと違うか、描いた強調 marks がいま描くべきもの（App::marks）と違えば古い。
+/// 強調が変わったページだけが古くなり、エントリは残るので、端末の画像を追える。(w, h) は PNG の画素数
 struct Img {
     epoch: u32,
+    marks: Vec<(Rect, bool)>,
     w: u32,
     h: u32,
 }
@@ -176,10 +208,15 @@ struct App {
     todo: VecDeque<usize>,
     keys: Keys,
     jumps: Jumps,
+    search: Search,
+    /// 検索語の入力中なら Some（後方か, 打った文字）
+    prompt: Option<(bool, String)>,
     msg: String,
     reloads: u32,
     relayout_at: Option<Instant>,
     dirty: bool,
+    /// ステータスの行だけを書き直す（画像は配置し直さない）
+    status_dirty: bool,
     /// t=f のときの PNG の置き場所。None なら t=d（base64 で直送）
     dir: Option<PathBuf>,
     /// t=f で PNG を書いたページ（古い順、FILES 枚まで）
@@ -232,10 +269,13 @@ pub fn run(cfg: Config, path: &Path, page: usize) -> anyhow::Result<()> {
         todo: VecDeque::new(),
         keys: Keys::default(),
         jumps: Jumps::default(),
+        search: Search::default(),
+        prompt: None,
         msg: String::new(),
         reloads: 0,
         relayout_at: None,
         dirty: true,
+        status_dirty: false,
         dir,
         files: VecDeque::new(),
         lost: 0,
@@ -293,7 +333,7 @@ fn spawn_watcher(path: PathBuf, tx: Sender<Msg>) {
 impl App {
     fn main_loop(&mut self, rx: &Receiver<Msg>) {
         loop {
-            let wait = if self.dirty || !self.todo.is_empty() {
+            let wait = if self.dirty || self.status_dirty || !self.todo.is_empty() {
                 Duration::ZERO
             } else {
                 self.relayout_at.map_or(POLL, |t| {
@@ -321,6 +361,9 @@ impl App {
             if self.dirty {
                 self.draw();
             } else {
+                if std::mem::take(&mut self.status_dirty) {
+                    term::write(&self.status());
+                }
                 self.prefetch();
             }
         }
@@ -332,13 +375,24 @@ impl App {
             Msg::Changed => self.reload(),
             Msg::Input(Event::Key(c)) => {
                 self.lost = 0;
+                if self.prompt.is_some() {
+                    self.edit(c);
+                    return true;
+                }
                 self.msg.clear();
                 match self.keys.feed(c) {
                     Some(Action::Quit) => return false,
-                    Some(a) => self.act(a),
-                    None => {}
+                    Some(Action::Prompt(back)) => {
+                        self.prompt = Some((back, String::new()));
+                        self.status_dirty = true;
+                    }
+                    Some(a) => {
+                        self.act(a);
+                        self.dirty = true;
+                    }
+                    // 入力途中のキーはステータスに出すだけ
+                    None => self.status_dirty = true,
                 }
-                self.dirty = true;
             }
             Msg::Input(Event::Wheel(d)) => {
                 self.lost = 0;
@@ -402,8 +456,93 @@ impl App {
                 self.epoch += 1;
                 self.clear();
             }
-            Action::Quit => {}
+            Action::Next(n) => self.next(n),
+            Action::Prompt(_) | Action::Quit => {}
         }
+    }
+
+    /// 検索語の入力。ステータスだけを書き直し、Enter で検索する。Esc・Ctrl-c と、空での Backspace で中止
+    fn edit(&mut self, c: char) {
+        let Some((back, q)) = &mut self.prompt else {
+            return;
+        };
+        match c {
+            '\r' | '\n' => {
+                let (back, q) = (*back, std::mem::take(q));
+                self.prompt = None;
+                self.find(q, back);
+                self.dirty = true;
+            }
+            '\x1b' | '\x03' => self.prompt = None,
+            '\x7f' | '\x08' => {
+                if q.pop().is_none() {
+                    self.prompt = None;
+                }
+            }
+            '\x15' => q.clear(), // Ctrl-u
+            c if !c.is_control() => q.push(c),
+            _ => {}
+        }
+        self.status_dirty = true;
+    }
+
+    /// 全ページを検索し、ビューの上端から最初の一致（back なら上の最後の一致）へ移る。q が空なら前の検索語を使う
+    fn find(&mut self, mut q: String, back: bool) {
+        if q.is_empty() {
+            q = std::mem::take(&mut self.search.query);
+        }
+        if q.is_empty() {
+            return;
+        }
+        self.search = Search {
+            hits: self.doc.search(&q),
+            query: q,
+            back,
+            cur: None,
+        };
+        self.next(1);
+    }
+
+    /// n 個先（負なら前）の一致へ移り、ジャンプ履歴に残す。いまの一致が見えていればその次から、
+    /// 見えていなければビューの上端から数える。一致が見えていればスクロールしない
+    fn next(&mut self, n: i64) {
+        let s = &self.search;
+        let (top, bot) = (self.scroll, self.scroll + self.layout.view_h);
+        let span = |i: usize| self.layout.span(s.hits[i].page, &s.hits[i].rects[0]);
+        let cur = s.cur.filter(|&i| span(i).0 < bot && span(i).1 > top);
+        let tops: Vec<u32> = (0..s.hits.len()).map(|i| span(i).0).collect();
+        let n = if s.back { -n } else { n };
+        let Some((i, wrapped)) = next_hit(&tops, cur, top, n) else {
+            if !s.query.is_empty() {
+                self.msg = format!("見つかりません: {}", s.query);
+            }
+            return;
+        };
+        let (page, r) = (s.hits[i].page, s.hits[i].rects[0]);
+        self.search.cur = Some(i);
+        let (scroll, pan) = self.layout.reveal(self.scroll, self.pan, page, &r);
+        if scroll != self.scroll {
+            self.jump(scroll);
+        }
+        self.pan = pan;
+        if wrapped {
+            self.msg = if n < 0 {
+                "先頭から末尾へ折り返しました"
+            } else {
+                "末尾から先頭へ折り返しました"
+            }
+            .into();
+        }
+    }
+
+    /// ページ p に描く強調（矩形, 濃いか）。検索の一致を淡く、いまの一致を濃く
+    fn marks(&self, p: usize) -> Vec<(Rect, bool)> {
+        let s = &self.search;
+        let i0 = s.hits.partition_point(|h| h.page < p);
+        let i1 = s.hits.partition_point(|h| h.page <= p);
+        (i0..i1)
+            .flat_map(|i| s.hits[i].rects.iter().map(move |&r| (r, s.cur == Some(i))))
+            .collect()
     }
 
     fn scroll_by(&mut self, d: i64) {
@@ -473,6 +612,11 @@ impl App {
             Ok(doc) => {
                 self.doc = doc;
                 self.epoch += 1;
+                // 一致の位置が変わるので検索し直す。いまの一致は分からなくなる
+                if !self.search.query.is_empty() {
+                    self.search.hits = self.doc.search(&self.search.query);
+                    self.search.cur = None;
+                }
                 self.reloads += 1;
                 self.relayout();
                 self.msg = format!("再読み込み（{} 回目）", self.reloads);
@@ -483,11 +627,12 @@ impl App {
     }
 
     fn fresh(&self, p: usize) -> bool {
-        self.imgs.get(&p).is_some_and(|i| i.epoch == self.epoch)
+        matches!(self.imgs.get(&p), Some(i) if i.epoch == self.epoch && i.marks == self.marks(p))
     }
 
     fn draw(&mut self) {
         self.dirty = false;
+        self.status_dirty = false;
         let mut out = String::new();
         // リサイズの直後（レイアウトがまだ前の大きさのもの）は画像を置かず、ステータスだけ描く
         let (vw, vh) = view(self.size, self.cell);
@@ -550,14 +695,15 @@ impl App {
             // 描き直すと同じページをまた先読みして失敗し続けるので、ステータスだけ書き直す
             Err(e) => {
                 self.msg = format!("p.{} を描けません: {e:#}", p + 1);
-                term::write(&self.status());
+                self.status_dirty = true;
             }
         }
     }
 
     /// ラスタライズして、転送する APC を返す
     fn transmit(&mut self, p: usize) -> anyhow::Result<String> {
-        let png = self.doc.render(p, self.layout.scale, self.dark)?;
+        let marks = self.marks(p);
+        let png = self.doc.render(p, self.layout.scale, self.dark, &marks)?;
         let s = match &self.dir {
             Some(d) => {
                 // 書きかけのファイルを端末に読ませないよう、別名で書いてから置き換える
@@ -577,6 +723,7 @@ impl App {
         };
         let img = Img {
             epoch: self.epoch,
+            marks,
             w: png.w,
             h: png.h,
         };
@@ -591,7 +738,7 @@ impl App {
         if !msg.starts_with("ENOENT") {
             // 描き直すと同じエラーが返り続けることがあるので、ステータスだけ書き直す
             self.msg = format!("p.{} の画像: {msg}", page + 1);
-            term::write(&self.status());
+            self.status_dirty = true;
             return;
         }
         // 端末に消されていた（Rex の画像の保存量の上限など）。次の描画で送り直す
@@ -601,12 +748,21 @@ impl App {
                 self.dirty = true;
             } else {
                 self.msg = "端末に画像を消され続けています（graphics.budget_mb か max_width を下げてください）".into();
-                term::write(&self.status());
+                self.status_dirty = true;
             }
         }
     }
 
     fn status(&self) -> String {
+        let row = self.size.rows.max(1);
+        // 最下行の右端には書かない（幅を読み違えても画面がずれないように）
+        let cols = (self.size.cols as usize).saturating_sub(1);
+        let slash = |back: bool| if back { '?' } else { '/' };
+        if let Some((back, q)) = &self.prompt {
+            // 入力中は検索語だけを出し、その後ろにカーソルを見せる
+            let (s, _) = term::fit(&format!("{}{q}", slash(*back)), cols);
+            return format!("\x1b[{row};1H\x1b[2K{s}\x1b[?25h");
+        }
         let cur = self.layout.page_at(self.scroll + self.layout.view_h / 2) + 1;
         let zoom = match self.zoom {
             Zoom::Page => "全体".to_string(),
@@ -614,14 +770,22 @@ impl App {
             Zoom::Width(f) => format!("{:.0}%", f * 100.0),
         };
         let dark = if self.dark { "  反転" } else { "" };
+        let s = &self.search;
+        let found = if s.hits.is_empty() {
+            String::new()
+        } else {
+            let i = s.cur.map_or("-".to_string(), |i| (i + 1).to_string());
+            format!("  {}{} {i}/{}", slash(s.back), s.query, s.hits.len())
+        };
         let n = self.doc.sizes.len();
-        let left = format!(" {}  p.{cur}/{n}  {zoom}{dark}  {}", self.name, self.msg);
-        // 最下行の右端には書かない（幅を読み違えても画面がずれないように）
-        let cols = (self.size.cols as usize).saturating_sub(1);
+        let left = format!(
+            " {}  p.{cur}/{n}  {zoom}{dark}{found}  {}",
+            self.name, self.msg
+        );
         let (right, rw) = term::fit(&self.keys.pending(), cols);
         let (left, lw) = term::fit(&left, cols.saturating_sub(rw + 1));
         let pad = " ".repeat(cols.saturating_sub(lw + rw));
-        format!("\x1b[{};1H\x1b[2K{left}{pad}{right}", self.size.rows.max(1))
+        format!("\x1b[?25l\x1b[{row};1H\x1b[2K{left}{pad}{right}")
     }
 }
 
@@ -671,6 +835,46 @@ mod tests {
                 Action::Quit,
             ]
         );
+    }
+
+    #[test]
+    fn search_keys() {
+        assert_eq!(
+            feed("/?n3nN2N"),
+            vec![
+                Action::Prompt(false),
+                Action::Prompt(true),
+                Action::Next(1),
+                Action::Next(3),
+                Action::Next(-1),
+                Action::Next(-2),
+            ]
+        );
+    }
+
+    #[test]
+    fn next_hit_starts_from_view_top_and_wraps() {
+        // 一致の上端（文書の順。2 段組では上へ戻ることがある）
+        let tops = [100, 500, 300, 900];
+        // いまの一致がなければ、上端 400 より下の最初（500）/ 上の最後（300）
+        assert_eq!(next_hit(&tops, None, 400, 1), Some((1, false)));
+        assert_eq!(next_hit(&tops, None, 400, -1), Some((2, false)));
+        // 上端ちょうどは前方に入れる
+        assert_eq!(next_hit(&tops, None, 500, 1), Some((1, false)));
+        // 回数つき
+        assert_eq!(next_hit(&tops, None, 400, 3), Some((3, false)));
+        assert_eq!(next_hit(&tops, None, 400, -2), Some((1, false)));
+        // 下にも上にもなければ折り返す
+        assert_eq!(next_hit(&tops, None, 950, 1), Some((0, true)));
+        assert_eq!(next_hit(&tops, None, 50, -1), Some((3, true)));
+        // いまの一致からは前後の番号へ。端で折り返す
+        assert_eq!(next_hit(&tops, Some(1), 0, 1), Some((2, false)));
+        assert_eq!(next_hit(&tops, Some(3), 0, 1), Some((0, true)));
+        assert_eq!(next_hit(&tops, Some(0), 0, -1), Some((3, true)));
+        assert_eq!(next_hit(&tops, Some(2), 0, 6), Some((0, true)));
+        // 1 つだけなら自分に戻る。一致がなければ None
+        assert_eq!(next_hit(&[10], Some(0), 0, 1), Some((0, true)));
+        assert_eq!(next_hit(&[], None, 0, 1), None);
     }
 
     #[test]

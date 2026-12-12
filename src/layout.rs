@@ -1,6 +1,8 @@
 //! 連続レイアウト: 全ページを縦に並べた 1 本の帯と、ビューポート・ページの座標の相互変換。純粋関数だけを置く。
 //! 座標は画素（px）。帯の y はいちばん上のページの上端を 0 とする。
 
+use mupdf::Rect;
+
 /// ページの間の余白（px）
 pub const GAP: u32 = 8;
 
@@ -149,6 +151,11 @@ impl Layout {
         i.map_or(scroll, |i| self.pages[i].y.min(self.max_scroll()))
     }
 
+    /// 幅 w のページの左端（ビューの x）。ページはビューの中央に置き、pan だけ左へずらす
+    fn left(&self, w: u32, pan: i64) -> i64 {
+        (i64::from(self.view_w) - i64::from(w)) / 2 - pan
+    }
+
     /// ビューに見える部分の配置。ページはビューの中央に置き、pan だけ左へずらす（ビューより広いページは両端が切れる）。
     /// `cell` はセルの画素サイズ (幅, 高さ)。
     pub fn visible(&self, scroll: u32, pan: i64, cell: (u32, u32)) -> Vec<Place> {
@@ -160,7 +167,7 @@ impl Layout {
             if bot <= 0 || top >= vh {
                 continue;
             }
-            let left = (vw - i64::from(p.w)) / 2 - pan;
+            let left = self.left(p.w, pan);
             let (sx, dx) = (0.max(-left), left.max(0));
             let sw = (i64::from(p.w) - sx).min(vw - dx);
             if sw <= 0 {
@@ -180,6 +187,33 @@ impl Layout {
             });
         }
         v
+    }
+
+    /// ページ page の矩形 r（pt）の、帯の上の縦の範囲 (上端, 下端)
+    pub fn span(&self, page: usize, r: &Rect) -> (u32, u32) {
+        let y = self.pages[page].y as f32;
+        let px = |v: f32| (y + v * self.scale) as u32; // 負なら 0
+        (px(r.y0), px(r.y1))
+    }
+
+    /// ページ page の矩形 r（pt）が見えるようにした (scroll, pan)。縦は、全部見えていれば動かさず、
+    /// そうでなければ上端をビューの上から 1/3 に置く。横は、はみ出していれば矩形の中央をビューの中央に寄せる。
+    pub fn reveal(&self, scroll: u32, pan: i64, page: usize, r: &Rect) -> (u32, i64) {
+        let (top, bot) = self.span(page, r);
+        let scroll = if top >= scroll && bot <= scroll + self.view_h {
+            scroll
+        } else {
+            top.saturating_sub(self.view_h / 3).min(self.max_scroll())
+        };
+        let w = self.pages[page].w;
+        let x = |v: f32| self.left(w, pan) + (v * self.scale) as i64;
+        let pan = if x(r.x0) >= 0 && x(r.x1) <= i64::from(self.view_w) {
+            pan
+        } else {
+            let m = self.max_pan();
+            ((((r.x0 + r.x1) / 2.0 * self.scale) as i64) - i64::from(w / 2)).clamp(-m, m)
+        };
+        (scroll, pan)
     }
 
     /// 端末に置いておくページ。見えているページと、その前後を近い順に（同じ距離なら後ろを先に）、
@@ -347,6 +381,49 @@ mod tests {
         // ページの上端が max_scroll より下なら max_scroll
         let t = Layout::new(&[A4, A4, A4], 1000, 2000, Zoom::Width(1.0), 2000);
         assert_eq!(t.page_top(0, 2), t.max_scroll());
+    }
+
+    fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+        Rect { x0, y0, x1, y1 }
+    }
+
+    #[test]
+    fn reveal_scrolls_only_when_hidden() {
+        // 1000 px 幅に A4 を幅合わせ: scale = 1000 / 595.28
+        let l = Layout::new(&[A4, A4, A4], 1000, 800, Zoom::Width(1.0), 2000);
+        let s = l.scale;
+        let r = rect(100.0, 200.0, 150.0, 210.0);
+        let (top, bot) = l.span(1, &r);
+        assert_eq!(top, (l.pages[1].y as f32 + 200.0 * s) as u32);
+        assert_eq!(bot, (l.pages[1].y as f32 + 210.0 * s) as u32);
+        // 全部見えていれば動かさない
+        assert_eq!(l.reveal(top - 10, 0, 1, &r), (top - 10, 0));
+        assert_eq!(l.reveal(bot - 800, 0, 1, &r), (bot - 800, 0));
+        // 見えていなければ、上端をビューの上から 1/3 に
+        assert_eq!(l.reveal(0, 0, 1, &r), (top - 800 / 3, 0));
+        assert_eq!(l.reveal(bot - 801, 0, 1, &r), (top - 800 / 3, 0));
+        // 帯の端では止まる
+        assert_eq!(l.reveal(5000, 0, 0, &rect(0.0, 0.0, 10.0, 10.0)), (0, 0));
+        let last = rect(0.0, 830.0, 10.0, 840.0);
+        assert_eq!(l.reveal(0, 0, 2, &last).0, l.max_scroll());
+    }
+
+    #[test]
+    fn reveal_pans_to_hidden_rect() {
+        // 1500 px 幅のページを 1000 px のビューで見る（±250 px 動かせる）
+        let l = Layout::new(&[A4], 1000, 800, Zoom::Width(1.5), 2000);
+        let s = l.scale;
+        // 中央にあれば動かさない
+        let mid = rect(280.0, 10.0, 300.0, 20.0);
+        assert_eq!(l.reveal(0, 0, 0, &mid), (0, 0));
+        // 右端の矩形は、中央に寄せようとして上限で止まる
+        let right = rect(560.0, 10.0, 580.0, 20.0);
+        assert_eq!(l.reveal(0, 0, 0, &right), (0, 250));
+        // 左端まで寄せたビュー（ページの 0〜1000 px）から少しはみ出す矩形は、その中央がビューの中央に来る
+        let r = rect(380.0, 10.0, 400.0, 20.0);
+        let want = (390.0 * s) as i64 - 750;
+        assert_eq!(l.reveal(0, -250, 0, &r), (0, want));
+        assert!(want > 0 && want < 250);
     }
 
     #[test]
