@@ -1,5 +1,6 @@
-//! 状態、キーマップ、メインループ。入力・ファイル監視・ソケットはスレッドに分け、mpsc でメインループに集める。
-//! ラスタライズはメインスレッドで行う（mupdf の Document はスレッドをまたげない）。先読みは入力がないときに 1 枚ずつ。
+//! State, key map and main loop. Input, file watching and the socket run on their own threads and feed the
+//! main loop through mpsc. Rasterizing happens on the main thread (a mupdf Document cannot cross threads).
+//! Prefetching renders one page at a time while there is no input.
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -17,32 +18,34 @@ use crate::rex::{self, Job, Rex};
 use crate::term::{self, Event, Size};
 use crate::{OpenArgs, kitty, synctex};
 
-/// 見えているページの前後に先読みする枚数（片側の上限。実際の枚数は graphics.budget_mb で決まる）
+/// Pages to prefetch before and after the visible ones (upper bound per side; graphics.budget_mb sets the
+/// actual number)
 const AHEAD: usize = 2;
-/// 拡大・縮小とリサイズのあと、再ラスタライズを待ってまとめる時間
+/// After zooming or resizing, wait this long and rasterize once for the whole burst
 const SETTLE: Duration = Duration::from_millis(150);
-/// 何も起きないときに端末の大きさを確かめる間隔
+/// How often to check the terminal size when nothing happens
 const POLL: Duration = Duration::from_millis(100);
-/// キー入力の間に、端末に消された画像を送り直す回数の上限（送り直しが止まらないときの歯止め）
+/// Most resends of images the terminal deleted between two key presses (stops an endless resend loop)
 const MAX_RESEND: u32 = 10;
-/// t=f で書いた PNG を残しておく枚数。端末が読み終える前に消さないよう、すぐには消さずに古いものから消す
+/// PNGs written for t=f that are kept. They are not deleted at once, so the terminal can finish reading
+/// them; the oldest goes first
 const FILES: usize = 16;
-/// 順方向 SyncTeX の強調を出しておく時間
+/// How long the forward search dot stays
 const FLASH: Duration = Duration::from_secs(2);
-/// ダブルクリックの 2 回の押す間の上限
+/// Longest time between the two presses of a double-click
 const DOUBLE: Duration = Duration::from_millis(500);
 
 enum Msg {
     Input(Event),
-    /// PDF が書き換わった（ファイル監視のスレッドから）
+    /// The PDF was rewritten (from the file watcher thread)
     Changed,
-    /// ソケット API の要求（ソケットのスレッドから）。結果を送り返す
+    /// A socket API request (from the socket thread). The result is sent back
     Call(Call, ipc::Reply),
-    /// ステータスに出す失敗の知らせ（子プロセスを待つスレッドから）
+    /// A failure to show on the status line (from the thread that waits for child processes)
     Note(String),
 }
 
-/// キー操作の結果。数値プレフィックスは n に入る。
+/// The result of a key press. A count prefix goes into n.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     Lines(i64),
@@ -60,20 +63,20 @@ pub enum Action {
     Back(usize),
     Forward(usize),
     Redraw,
-    /// 検索語の入力を始める（true は後方 `?`）
+    /// Start typing a search query (true is backward, `?`)
     Prompt(bool),
-    /// n 個先（負なら前）の一致へ
+    /// To the n-th next match (previous if negative)
     Next(i64),
-    /// 検索の強調を隠す（Esc。`n` / `N` でまた出す）
+    /// Hide the search highlights (Esc; `n` / `N` show them again)
     Unmark,
-    /// 逆方向 SyncTeX（`gs` / Enter）
+    /// Inverse search (`gs` / Enter)
     Inverse,
-    /// 選択した文章をコピーして、選択を消す
+    /// Copy the selected text and clear the selection
     Yank,
     Quit,
 }
 
-/// 数値プレフィックスと `g` の待ち
+/// The pending count prefix and `g`
 #[derive(Default)]
 pub struct Keys {
     count: Option<usize>,
@@ -133,23 +136,24 @@ impl Keys {
             'y' => Action::Yank,
             'q' | '\x03' => Action::Quit, // Ctrl-c
             '\x1b' if count.is_none() => Action::Unmark,
-            _ => return None, // 入力途中の Esc など。待ちを捨てる
+            _ => return None, // Esc in the middle of a key, etc.: drop what is pending
         })
     }
 
-    /// ステータスに出す、入力途中のキー（例: "12g"）
+    /// The keys typed so far, for the status line (e.g. "12g")
     pub fn pending(&self) -> String {
         let n = self.count.map(|n| n.to_string()).unwrap_or_default();
         format!("{n}{}", if self.g { "g" } else { "" })
     }
 }
 
-/// ダブルクリックの判定。前に左ボタンを押した時刻と位置を覚える
+/// Double-click detection. Remembers the time and position of the last left-button press
 #[derive(Default)]
 pub struct Clicks(Option<(Instant, u32, u32)>);
 
 impl Clicks {
-    /// 時刻 t に (x, y) で押した。前に押してから DOUBLE 以内で、縦横とも near 画素以内ならダブルクリック（3 回目は 1 回目から数え直す）
+    /// A press at (x, y) at time t. It is a double-click if it comes within DOUBLE of the last press and
+    /// within near pixels both ways (a third press starts counting again)
     pub fn press(&mut self, t: Instant, x: u32, y: u32, near: u32) -> bool {
         let double = self.0.is_some_and(|(t0, x0, y0)| {
             t.duration_since(t0) <= DOUBLE && x.abs_diff(x0) <= near && y.abs_diff(y0) <= near
@@ -159,7 +163,7 @@ impl Clicks {
     }
 }
 
-/// ジャンプ履歴（`G`・`gg`・`{N}G`・検索・順方向 SyncTeX で記録）
+/// Jump history (recorded by `G`, `gg`, `{N}G`, search and forward search)
 #[derive(Default)]
 pub struct Jumps {
     list: Vec<Anchor>,
@@ -181,7 +185,7 @@ impl Jumps {
             return None;
         }
         if self.pos == self.list.len() {
-            self.list.push(here); // Ctrl-i で戻ってこられるように
+            self.list.push(here); // so that Ctrl-i can come back here
         }
         self.pos = self.pos.saturating_sub(n);
         Some(self.list[self.pos])
@@ -196,9 +200,10 @@ impl Jumps {
     }
 }
 
-/// 検索で移る先の一致の番号と、端で折り返したか。`tops` は各一致の上端（帯の y、文書の順）。
-/// いまの一致 `cur` があればそこから、なければビューの上端 `from` から数えて、n 個先（負なら前）。
-/// cur がないとき、前方の 1 個目は from より下の最初、後方の 1 個目は上の最後。一致がなければ None
+/// The index of the match a search moves to, and whether it wrapped around an end. `tops` are the tops of
+/// the matches (y in the strip, in document order). Counts n matches ahead (back if negative) from the
+/// current match `cur`, or from the view top `from` if there is none. Without cur, the first match forward
+/// is the first one below from, and the first one backward is the last one above. None if nothing matched
 pub fn next_hit(tops: &[u32], cur: Option<usize>, from: u32, n: i64) -> Option<(usize, bool)> {
     let len = tops.len() as i64;
     let t = n + match cur {
@@ -209,29 +214,31 @@ pub fn next_hit(tops: &[u32], cur: Option<usize>, from: u32, n: i64) -> Option<(
     (len > 0).then(|| (t.rem_euclid(len) as usize, !(0..len).contains(&t)))
 }
 
-/// 検索の状態。hits は文書の順で、cur はいまの一致の番号
+/// Search state. hits are in document order; cur is the index of the current match
 #[derive(Default)]
 struct Search {
     query: String,
     back: bool,
     hits: Vec<Hit>,
     cur: Option<usize>,
-    /// Esc で強調を隠している（次の n / N でまた出す）
+    /// Highlights hidden with Esc (the next n / N shows them again)
     hidden: bool,
 }
 
-/// 文章の選択。ドラッグを始めたページの文字と押した点（pt）、選んだ出力行ごとの (矩形, 文字)。何も選ばずに離したら捨てる
+/// A text selection: the text of the page where the drag started, the press point (pt), and
+/// (rect, text) for each selected output line. Dropped if released with nothing selected
 struct Sel {
     page: usize,
     text: doc::Text,
     from: (f32, f32),
     lines: Vec<(Rect, String)>,
-    /// ボタンを押している（離したあとの動きでは選び直さない）
+    /// The button is held (moves after release do not reselect)
     held: bool,
 }
 
-/// 端末に送った画像。epoch がいまのものと違うか、描いた強調 marks がいま描くべきもの（App::marks）と違えば古い。
-/// 強調が変わったページだけが古くなり、エントリは残るので、端末の画像を追える。(w, h) は PNG の画素数
+/// An image sent to the terminal. It is stale if its epoch differs from the current one, or if the marks
+/// drawn on it differ from what should be drawn now (App::marks). Only pages whose highlights changed go
+/// stale, and the entry stays, so the terminal's images can be tracked. (w, h) is the PNG size in pixels
 struct Img {
     epoch: u32,
     marks: Vec<(Rect, Mark)>,
@@ -249,60 +256,61 @@ struct App {
     zoom: Zoom,
     layout: Layout,
     scroll: u32,
-    /// 横移動（ビューの中央からのずれ, px）。ページがビューより広いときだけ動く
+    /// Horizontal pan (offset from the view center, px). Moves only when the page is wider than the view
     pan: i64,
     dark: bool,
-    /// 再読み込み・倍率の変更・色反転・Ctrl-L で増やし、送った画像を古いものにする
+    /// Bumped by reload, zoom changes, dark mode and Ctrl-L to make sent images stale
     epoch: u32,
     imgs: HashMap<usize, Img>,
     placed: Vec<usize>,
-    /// 先読みするページ（近い順）
+    /// Pages to prefetch (nearest first)
     todo: VecDeque<usize>,
     keys: Keys,
     jumps: Jumps,
     search: Search,
-    /// 順方向 SyncTeX で出している丸 (ページ, 丸を描く正方形, 消す時刻)
+    /// The dot shown by forward search (page, square the dot is drawn in, time to remove it)
     sync: Option<(usize, Rect, Instant)>,
     clicks: Clicks,
     sel: Option<Sel>,
-    /// .synctex.gz のあるディレクトリ（`open --synctex-dir`）
+    /// Directory holding .synctex.gz (`open --synctex-dir`)
     synctex_dir: Option<PathBuf>,
-    /// 検索語の入力中なら Some（後方か, 打った文字）
+    /// Some while a search query is being typed (backward, typed text)
     prompt: Option<(bool, String)>,
-    /// ステータスに出す知らせ。Err は失敗（Rex には state=error で知らせる）
+    /// The message on the status line. Err is a failure (reported to Rex with state=error)
     msg: Result<String, String>,
     reloads: u32,
     relayout_at: Option<Instant>,
     dirty: bool,
-    /// ステータスの行だけを書き直す（画像は配置し直さない）
+    /// Rewrite only the status line (do not place the images again)
     status_dirty: bool,
-    /// t=f のときの PNG の置き場所。None なら t=d（base64 で直送）
+    /// Where PNGs go for t=f. None means t=d (sent inline as base64)
     dir: Option<PathBuf>,
-    /// t=f で PNG を書いたページ（古い順、FILES 枚まで）
+    /// Pages whose PNG was written for t=f (oldest first, up to FILES)
     files: VecDeque<usize>,
-    /// 前のキー入力から、端末に消された画像を送り直した回数
+    /// Images deleted by the terminal and resent since the last key press
     lost: u32,
-    /// 子プロセスを待つスレッドに渡す
+    /// Given to the threads that wait for child processes
     tx: Sender<Msg>,
-    /// Rex の中で動いていれば Some
+    /// Some when running inside Rex
     rex: Option<Rex>,
-    /// 逆方向のあとでフォーカスを戻すブロック（`--origin-block` か、直前に forward を送ってきたブロック）
+    /// The block that gets focus back after an inverse search (`--origin-block`, or the block that sent
+    /// the latest forward search)
     origin: Option<String>,
 }
 
-/// 画像を置く範囲（最下行のステータスを除く）の画素数
+/// Size in pixels of the area for images (everything but the status line at the bottom)
 fn view(size: Size, cell: (u32, u32)) -> (u32, u32) {
     (size.cols * cell.0, size.rows.saturating_sub(1) * cell.1)
 }
 
 pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
     let path = o.pdf.as_path();
-    // OSC7577_TOKEN を環境から消すので、スレッドを起こす前に作る
+    // Created before any thread starts, because it removes OSC7577_TOKEN from the environment
     let rex = Rex::new(path, o.synctex_dir.as_deref());
     let doc = Doc::open(path, false).with_context(|| path.display().to_string())?;
-    let size = Size::now().context("端末の大きさを取れません")?;
+    let size = Size::now().context("cannot get the terminal size")?;
     let cell = size.cell().context(
-        "端末が画素サイズを返しません（Kitty graphics に対応した端末で実行してください）",
+        "the terminal does not report its size in pixels (run in a terminal with Kitty graphics)",
     )?;
     let file = match cfg.graphics.transfer {
         Transfer::File => true,
@@ -313,10 +321,12 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
     let (vw, vh) = view(size, cell);
     let layout = Layout::new(&doc.sizes, vw, vh, zoom, cfg.graphics.max_width);
     let (tx, rx) = mpsc::channel();
-    // ソケットを作れなくても（同じ PDF のビューワが動いているなど）、ビューワとしては動く
+    // Without a socket (say, a viewer for the same PDF is running) this still works as a viewer
     let server = ipc::serve(path, tx.clone(), Msg::Call);
-    // forward が続いて rex split が 2 回走ったときは、先に起動したビューワに順方向を頼んで終わる（このブロックは閉じる）。
-    // 先のビューワがロックを取ってからソケットを作るまでを、1 秒まで待つ。確かめられなければ（置き場所が check を通らないなど）動いていないとみなす
+    // When two forward calls in a row ran rex split twice, hand the forward search to the viewer started
+    // first and exit (this block closes). Wait up to 1 s for that viewer to go from taking the lock to
+    // creating its socket. If that cannot be confirmed (the directory fails the check, etc.), assume it is
+    // not running
     if let (Err(_), Some(tex), Some(line)) = (&server, o.forward_tex.clone(), o.forward_line)
         && ipc::running(path, 20).unwrap_or(false)
     {
@@ -327,14 +337,14 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
             col: 0,
             origin_block,
         };
-        _ = ipc::request(path, &call); // 失敗は先のビューワのステータスに出る
+        _ = ipc::request(path, &call); // failures show on the other viewer's status line
         return Ok(());
     }
-    // 画像の置き場所は、先のビューワに頼んで終わるときに残らないよう、そのあとで作る
+    // The image directory is created only now, so that it is not left behind when handing off and exiting
     let dir = if file { Some(image_dir()?) } else { None };
     let msg = match &server {
         Ok(_) => Ok(String::new()),
-        Err(e) => Err(format!("順方向検索を受けられません: {e:#}")),
+        Err(e) => Err(format!("cannot accept forward search: {e:#}")),
     };
     let mut app = App {
         name: path.file_name().map_or_else(
@@ -378,14 +388,15 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
         rex,
         origin: o.origin_block,
     };
-    // 終わるのを待つ（すぐ q を押されても、終了時の shell への付け替えより後に着かないように。約 20 ms）
+    // Wait for it to finish (about 20 ms), so that even if q is pressed at once, this label cannot arrive
+    // after the switch back to shell on exit
     if let Some(r) = &app.rex {
         let (what, mut c) = r.label_pdf(path);
         if let Err(e) = wait(what, &mut c) {
             app.msg = Err(e);
         }
     }
-    // forward が rex split で起動したときは、起動した直後に順方向をする
+    // When forward started this viewer with rex split, do the forward search right after startup
     if let (Some(tex), Some(line)) = (&o.forward_tex, o.forward_line)
         && let Err(e) = app.forward(tex, line, 0)
     {
@@ -395,12 +406,13 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
     term::spawn_reader(tx.clone(), Msg::Input);
     spawn_watcher(path.to_path_buf(), tx);
     app.main_loop(&rx);
-    // ここに来るのは q で終わるときだけ（端末を失ったときは来ない）なので、Rex の記録を消してよい
+    // Only reached when quitting with q (not when the terminal is lost), so the Rex record can be cleared
     let imgs = app.imgs.keys().map(|&p| kitty::delete(p));
     let bye: String = imgs.chain(app.rex.as_ref().map(Rex::bye)).collect();
     term::write(&bye);
     drop(guard);
-    // ブロックのラベルを tex:<PDF> から shell に戻す。待たない（rex が応えなくても、すぐシェルに戻る）
+    // Set the block label from tex:<PDF> back to shell. Do not wait (return to the shell at once even if
+    // rex does not answer)
     if let Some(r) = &app.rex {
         let (_, mut c) = r.label_shell();
         let quiet = || Stdio::null();
@@ -412,7 +424,8 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// t=f で渡す PNG の置き場所 `rextexview-<uid>/<pid>`。ほかのユーザーから読めないように 0700 で作る
+/// The directory `rextexview-<uid>/<pid>` for PNGs passed with t=f. Created 0700 so other users cannot
+/// read it
 fn image_dir() -> anyhow::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let base = ipc::private_dir()?;
@@ -422,13 +435,14 @@ fn image_dir() -> anyhow::Result<PathBuf> {
         .mode(0o700)
         .recursive(true)
         .create(&d)
-        .with_context(|| format!("{} を作れません", d.display()))?;
+        .with_context(|| format!("cannot create {}", d.display()))?;
     Ok(d)
 }
 
-/// 子プロセス（逆方向のコマンドと `rex`）を別のスレッドで順に実行する。(名前, コマンド) の名前は知らせの文に使う。
-/// 失敗（0 以外の終了）したらそこで止めて stderr を、10 秒で終わらなければ止めて（`nvim --headless` はコマンドが失敗すると終わらない）、
-/// ステータスで知らせる。画面を崩さないよう、標準出力はつながない
+/// Run child processes (the inverse search command and `rex`) in order on another thread. The name in
+/// (name, command) is used in messages. On failure (nonzero exit) stop there and report stderr; if one
+/// does not finish in 10 s, kill it (`nvim --headless` does not exit when its command fails). Both are
+/// reported on the status line. Standard output is not connected, so it cannot mess up the screen
 fn spawn(cmds: Vec<Job>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
         for (what, mut c) in cmds {
@@ -440,32 +454,33 @@ fn spawn(cmds: Vec<Job>, tx: Sender<Msg>) {
     });
 }
 
-/// 子プロセスを実行して終わるのを待つ。失敗は知らせる文にする（spawn と、forward の rex split）
+/// Run a child process and wait for it to finish. Failures become a message (used by spawn and by the
+/// rex split of forward)
 pub fn wait(what: &str, c: &mut Command) -> Result<(), String> {
     let mut child = (c.stdin(Stdio::null()).stdout(Stdio::null()))
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{what}を実行できません: {e}"))?;
+        .map_err(|e| format!("cannot run {what}: {e}"))?;
     for _ in 0..1000 {
         match child.try_wait() {
             Ok(Some(st)) if st.success() => return Ok(()),
             Ok(Some(st)) => {
                 let out = child.wait_with_output().map(|o| o.stderr);
                 let err = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
-                return Err(format!("{what}が失敗しました（{st}）: {}", err.trim()));
+                return Err(format!("{what} failed ({st}): {}", err.trim()));
             }
-            // 逆方向のコマンドが終わったら、すぐ次の rex block focus に移れるように短く待つ
+            // Short sleeps, so the next rex block focus runs right after the inverse search command ends
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(format!("{what}を待てません: {e}")),
+            Err(e) => return Err(format!("cannot wait for {what}: {e}")),
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err(format!("{what}が 10 秒で終わらないので止めました"))
+    Err(format!("stopped {what}: it did not finish in 10 s"))
 }
 
-/// PDF の mtime と大きさを 250 ms ごとに見る。変わったあと 2 回続けて同じになったら知らせる
-/// （latexmk が書き込んでいる途中で読まないため。読んだ側でも末尾の %%EOF を確かめる）
+/// Check the PDF's mtime and size every 250 ms. Report a change once it reads the same twice in a row
+/// (so the PDF is not read while latexmk is still writing it; the reader also checks the trailing %%EOF)
 fn spawn_watcher(path: PathBuf, tx: Sender<Msg>) {
     std::thread::spawn(move || {
         let stat = || doc::stamp(&path);
@@ -499,7 +514,7 @@ impl App {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            // 溜まった入力をまとめて処理してから 1 回だけ描く（キーリピートで描画が遅れないように）
+            // Handle all queued input, then draw once (so key repeat does not make drawing fall behind)
             for m in first.into_iter().chain(rx.try_iter()) {
                 if !self.handle(m) {
                     return;
@@ -513,7 +528,7 @@ impl App {
             }
             match self.relayout_at {
                 Some(t) if t <= Instant::now() => self.relayout(),
-                // 落ち着くまでは、前の大きさと倍率で先読みしない
+                // Until things settle, do not prefetch at the old size and zoom
                 Some(_) => self.todo.clear(),
                 None => {}
             }
@@ -528,10 +543,10 @@ impl App {
         }
     }
 
-    /// false を返したら終了
+    /// Returns false to quit
     fn handle(&mut self, m: Msg) -> bool {
         match m {
-            // 順方向の前に読み直していれば、同じ内容をもう一度読まない
+            // If a forward search already reloaded it, do not read the same content again
             Msg::Changed if doc::stamp(&self.path) == self.doc.stamp => {}
             Msg::Changed => _ = self.reload(),
             Msg::Call(c, reply) => {
@@ -544,7 +559,8 @@ impl App {
                 self.msg = Err(s);
                 self.status_dirty = true;
             }
-            // 1 回のクリックは選択を消し、ドラッグに備えて押したページの文字を読む。ダブルクリックは逆方向
+            // A single click clears the selection and reads the text of the pressed page, ready for a drag.
+            // A double-click does an inverse search
             Msg::Input(Event::Press(x, y)) => {
                 self.lost = 0;
                 self.dirty |= self.sel.take().is_some_and(|s| !s.lines.is_empty());
@@ -553,7 +569,7 @@ impl App {
                     self.inverse(at);
                 } else if let Some((page, x, y)) = at {
                     let text = self.doc.text(page).inspect_err(|e| {
-                        self.msg = Err(format!("p.{} の文字を読めません: {e:#}", page + 1));
+                        self.msg = Err(format!("cannot read the text of p.{}: {e:#}", page + 1));
                         self.status_dirty = true;
                     });
                     self.sel = text.ok().map(|text| Sel {
@@ -565,7 +581,7 @@ impl App {
                     });
                 }
             }
-            // 選ぶのはドラッグを始めたページの中だけ。ページの外ではその端で止める
+            // Select only within the page where the drag started; outside it, stop at its edge
             Msg::Input(Event::Drag(x, y)) => {
                 if let Some(s) = self.sel.as_mut().filter(|s| s.held) {
                     let to = self.layout.clamp(s.page, self.scroll, self.pan, x, y);
@@ -591,7 +607,8 @@ impl App {
                         self.prompt = Some((back, String::new()));
                         self.status_dirty = true;
                     }
-                    // 隠す強調も選択もなければ、入力途中のキーを捨てた Esc と同じくステータスだけ
+                    // With no highlights or selection to hide, only the status line changes, as for an
+                    // Esc that drops pending keys
                     Some(Action::Unmark)
                         if (self.search.hidden || self.search.hits.is_empty())
                             && self.sel.is_none() =>
@@ -602,7 +619,7 @@ impl App {
                         self.act(a);
                         self.dirty = true;
                     }
-                    // 入力途中のキーはステータスに出すだけ
+                    // Pending keys only show on the status line
                     None => self.status_dirty = true,
                 }
             }
@@ -611,7 +628,8 @@ impl App {
                 self.scroll_by(i64::from(d) * i64::from(self.cell.1));
                 self.dirty = true;
             }
-            // フォーカスが戻ったら配置し直す。端末が画像を消していれば ENOENT が返り、送り直す
+            // Place the images again when focus returns. If the terminal deleted them, ENOENT comes back
+            // and they are resent
             Msg::Input(Event::Focus(gained)) => self.dirty |= gained,
             Msg::Input(Event::Kitty(page, msg)) => self.on_reply(page, &msg),
         }
@@ -640,7 +658,7 @@ impl App {
                 let g = (f + 0.1 * d as f32).clamp(0.1, self.layout.max_zoom);
                 if d > 0 && g <= f {
                     let w = self.cfg.graphics.max_width;
-                    let s = format!("これ以上拡大できません（graphics.max_width = {w} px）");
+                    let s = format!("cannot zoom in further (graphics.max_width = {w} px)");
                     self.msg = Ok(s);
                 }
                 self.set_zoom(Zoom::Width(g));
@@ -675,13 +693,13 @@ impl App {
             {
                 Some(c) if !c.is_empty() => {
                     term::write(&term::osc52(&c));
-                    self.msg = Ok(format!("コピーしました（{} 文字）", c.chars().count()));
+                    self.msg = Ok(format!("copied {} characters", c.chars().count()));
                 }
-                // 選んでいない（空白だけを選んだときも）
-                _ => self.msg = Ok("選択していません".into()),
+                // Nothing selected (also when only white space was selected)
+                _ => self.msg = Ok("nothing selected".into()),
             },
             Action::Inverse => {
-                // 出している検索の一致が見えていればその位置、なければビューの中央
+                // At the shown search match if it is visible, otherwise at the center of the view
                 let s = &self.search;
                 let hit = s.cur.map(|i| &s.hits[i]);
                 let at = match hit.filter(|h| !s.hidden && self.shown(h)) {
@@ -700,7 +718,8 @@ impl App {
         }
     }
 
-    /// 検索語の入力。ステータスだけを書き直し、Enter で検索する。Esc・Ctrl-c と、空での Backspace で中止
+    /// Typing a search query. Rewrites only the status line; Enter searches. Esc, Ctrl-c and Backspace on
+    /// an empty query cancel
     fn edit(&mut self, c: char) {
         let Some((back, q)) = &mut self.prompt else {
             return;
@@ -725,7 +744,8 @@ impl App {
         self.status_dirty = true;
     }
 
-    /// 全ページを検索し、ビューの上端から最初の一致（back なら上の最後の一致）へ移る。q が空なら前の検索語を使う
+    /// Search all pages and move to the first match below the view top (with back, the last match above
+    /// it). An empty q reuses the previous query
     fn find(&mut self, mut q: String, back: bool) {
         if q.is_empty() {
             q = std::mem::take(&mut self.search.query);
@@ -742,8 +762,8 @@ impl App {
         self.next(1);
     }
 
-    /// n 個先（負なら前）の一致へ移り、ジャンプ履歴に残す。いまの一致が見えていればその次から、
-    /// 見えていなければビューの上端から数える。一致が見えていればスクロールしない
+    /// Move n matches ahead (back if negative) and record it in the jump history. Counts from the current
+    /// match if it is visible, otherwise from the view top. Does not scroll if the match is already visible
     fn next(&mut self, n: i64) {
         let s = &self.search;
         let cur = s.cur.filter(|&i| self.shown(&s.hits[i]));
@@ -755,7 +775,7 @@ impl App {
         let n = if s.back { -n } else { n };
         let Some((i, wrapped)) = next_hit(&tops, cur, self.scroll, n) else {
             if !s.query.is_empty() {
-                self.msg = Ok(format!("見つかりません: {}", s.query));
+                self.msg = Ok(format!("not found: {}", s.query));
             }
             return;
         };
@@ -765,21 +785,21 @@ impl App {
         self.reveal(page, &r);
         if wrapped {
             self.msg = Ok(if n < 0 {
-                "先頭から末尾へ折り返しました"
+                "wrapped from top to bottom"
             } else {
-                "末尾から先頭へ折り返しました"
+                "wrapped from bottom to top"
             }
             .into());
         }
     }
 
-    /// 一致（の 1 つ目の矩形）が少しでもビューに見えているか
+    /// Whether any part of the match (its first rect) is visible in the view
     fn shown(&self, h: &Hit) -> bool {
         let (top, bot) = self.layout.span(h.page, &h.rects[0]);
         top < self.scroll + self.layout.view_h && bot > self.scroll
     }
 
-    /// ページ page の矩形 r が見えるようにスクロールし（Layout::reveal）、スクロールしたらジャンプ履歴に残す
+    /// Scroll so that rect r on page page is visible (Layout::reveal), and record a jump if it scrolled
     fn reveal(&mut self, page: usize, r: &Rect) {
         let (scroll, pan) = self.layout.reveal(self.scroll, self.pan, page, r);
         if scroll != self.scroll {
@@ -788,7 +808,8 @@ impl App {
         self.pan = pan;
     }
 
-    /// ページ p に描く強調。検索の一致を淡く、いまの一致を濃く。文章の選択。順方向 SyncTeX の丸
+    /// Highlights to draw on page p: search matches light, the current match dark, the text selection,
+    /// and the forward search dot
     fn marks(&self, p: usize) -> Vec<(Rect, Mark)> {
         let s = &self.search;
         let i0 = s.hits.partition_point(|h| h.page < p);
@@ -797,16 +818,17 @@ impl App {
         let sel = self.sel.iter().filter(|s| s.page == p);
         let sync = self.sync.iter().filter(|f| f.0 == p);
         (i0..i1)
-            .filter(|_| !s.hidden) // Esc で隠しているときは描かない
+            .filter(|_| !s.hidden) // not drawn while hidden with Esc
             .flat_map(|i| s.hits[i].rects.iter().map(move |&r| (r, tint(i))))
             .chain(sel.flat_map(|s| s.lines.iter().map(|l| (l.0, doc::SEL))))
             .chain(sync.map(|f| (f.1, Mark::Dot)))
             .collect()
     }
 
-    /// 順方向 SyncTeX: .tex の line 行の位置に FLASH の間だけ丸を出し、見えていなければスクロールする
+    /// Forward search: show a dot at line line of the .tex for FLASH, and scroll to it if it is not visible
     fn forward(&mut self, tex: &str, line: u32, col: u32) -> anyhow::Result<Value> {
-        // コンパイルの直後は、ファイルの監視が落ち着くのを待たずに新しい PDF を読む（SyncTeX はもう新しい PDF の位置を返す）
+        // Right after a compile, read the new PDF without waiting for the file watcher to settle
+        // (SyncTeX already returns positions in the new PDF)
         if doc::stamp(&self.path) != self.doc.stamp {
             _ = self.reload();
         }
@@ -814,7 +836,7 @@ impl App {
         let sizes = &self.doc.sizes;
         let (page, rects, x) = synctex::pick(&all, |p| sizes.get(p).map_or(0.0, |s| s.1))
             .filter(|(p, ..)| *p < sizes.len())
-            .with_context(|| format!("SyncTeX の結果がありません: {tex}:{line}"))?;
+            .with_context(|| format!("no SyncTeX result for {tex}:{line}"))?;
         let m = self.doc.synctex_matrix(page);
         let dot = layout::from_synctex(layout::dot(rects[0], x), &m);
         let boxes: Vec<[f32; 4]> = rects
@@ -828,34 +850,35 @@ impl App {
         Ok(json!({ "page": page + 1, "point": point, "rects": boxes }))
     }
 
-    /// 逆方向 SyncTeX: (ページ, x, y)（pt）にある .tex の行を、inverse.command でエディタに開かせ、
-    /// 起動元のブロックへフォーカスを戻す。None はページの外
+    /// Inverse search: have inverse.command open the .tex line at (page, x, y) (pt) in the editor, then
+    /// give focus back to the origin block. None is outside any page
     fn inverse(&mut self, at: Option<(usize, f32, f32)>) {
         self.status_dirty = true;
         let Some((page, x, y)) = at else {
-            self.msg = Ok("ページの外です".into());
+            self.msg = Ok("outside the page".into());
             return;
         };
         let (x, y) = layout::to_synctex(x, y, &self.doc.synctex_matrix(page));
         match synctex::edit(page, x, y, &self.path, self.synctex_dir.as_deref()) {
             Ok((file, line)) => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
-                self.msg = Ok(format!("逆方向: {name}:{line}"));
-                // .tex のパスと行は位置パラメータ $1 と $2 で渡す（パスをシェルに解釈させない。Inverse::script）
+                self.msg = Ok(format!("inverse: {name}:{line}"));
+                // Pass the .tex path and line as positional parameters $1 and $2 (the shell does not
+                // parse the path; see Inverse::script)
                 let mut sh = Command::new("sh");
                 sh.args(["-c", &self.cfg.inverse.script(), "rextexview"]);
                 sh.arg(&file).arg(line.to_string());
-                let mut cmds = vec![("逆方向のコマンド", sh)];
+                let mut cmds = vec![("inverse.command", sh)];
                 if let (Some(_), Some(o)) = (&self.rex, &self.origin) {
                     cmds.push(rex::focus(o));
                 }
                 spawn(cmds, self.tx.clone());
             }
-            Err(e) => self.msg = Err(format!("逆方向: {e:#}")),
+            Err(e) => self.msg = Err(format!("inverse: {e:#}")),
         }
     }
 
-    /// ソケット API の要求を実行する
+    /// Carry out a socket API request
     fn call(&mut self, c: Call) -> anyhow::Result<Value> {
         let n = self.doc.sizes.len();
         Ok(match c {
@@ -882,12 +905,15 @@ impl App {
                 col,
                 origin_block,
             } => {
-                // キー入力と同じく前の知らせを消す（成功した forward のあとに前の失敗を残さない）
+                // Clear the previous message, as a key press does (no old failure left after a
+                // successful forward)
                 self.msg = Ok(String::new());
-                // 送り手のブロックを、逆方向のあとでフォーカスを戻す先にする（--origin-block より新しいほうを使う）
+                // The sender's block gets focus back after an inverse search (the newer one wins over
+                // --origin-block)
                 self.origin = origin_block.or(self.origin.take());
                 let v = self.forward(&tex, line, col)?;
-                // rex split で起動したときは、split がフォーカスを決めている（起動直後の forward はここを通らない）
+                // When started with rex split, split decides the focus (the forward right after startup
+                // does not come through here)
                 if let Some(r) = self.rex.as_ref().filter(|_| self.cfg.forward.focus_viewer) {
                     spawn(vec![rex::focus(&r.block)], self.tx.clone());
                 }
@@ -906,7 +932,8 @@ impl App {
         })
     }
 
-    /// Rex に状態（OSC 7501）と、再起動で開き直すコマンド（OSC 7577）を知らせる。送るかどうかは Rex::report が決める
+    /// Tell Rex the state (OSC 7501) and the command that reopens the viewer after a restart (OSC 7577).
+    /// Rex::report decides whether to send
     fn report(&mut self) {
         let Some(_) = &self.rex else { return };
         let page = self.page() + 1;
@@ -922,12 +949,12 @@ impl App {
         }
     }
 
-    /// 現在ページ（ビューの縦の中央を含むページ、0 始まり）
+    /// The current page (the page at the vertical center of the view, 0-based)
     fn page(&self) -> usize {
         self.layout.page_at(self.scroll + self.layout.view_h / 2)
     }
 
-    /// 幅合わせを 1 とした倍率
+    /// Zoom factor, with fit width as 1
     fn zoom_f(&self) -> f32 {
         match self.zoom {
             Zoom::Width(f) => f,
@@ -944,19 +971,19 @@ impl App {
         self.layout.anchor(self.scroll)
     }
 
-    /// スクロール位置 to へ移り、移る前の位置をジャンプ履歴に残す
+    /// Scroll to to, recording the position before the move in the jump history
     fn jump(&mut self, to: u32) {
         self.jumps.record(self.anchor());
         self.scroll = to;
     }
 
-    /// 拡大・縮小は少し待ってから、まとめて 1 回ラスタライズし直す
+    /// Zooming waits a little, then rasterizes again once for the whole burst
     fn set_zoom(&mut self, z: Zoom) {
         self.zoom = z;
         self.relayout_at = Some(Instant::now() + SETTLE);
     }
 
-    /// 文字と画像の配置を消す（画像のデータは残す）
+    /// Clear the text and the image placements (the image data stays)
     fn clear(&mut self) {
         term::write(&format!("{}{}", kitty::unplace_all(), term::CLEAR));
         self.placed.clear();
@@ -972,12 +999,14 @@ impl App {
         if let Some(c) = s.cell() {
             self.cell = c;
         }
-        // rex split の直後は仮の大きさから実際の大きさに変わる。落ち着くまで待ってから描き直す
+        // Right after rex split the size changes from a provisional one to the real one. Wait for it to
+        // settle before drawing again
         self.clear();
         self.relayout_at = Some(Instant::now() + SETTLE);
     }
 
-    /// いまの大きさとズームでレイアウトし直す。ビューの上端（ページとページ内の位置）と、横の中央に見えている点を保つ
+    /// Lay out again for the current size and zoom. Keeps the view top (page and position in it) and the
+    /// point shown at the horizontal center
     fn relayout(&mut self) {
         let (a, old) = (self.anchor(), self.layout.scale);
         let (vw, vh) = view(self.size, self.cell);
@@ -989,7 +1018,8 @@ impl App {
         if self.layout.scale != old {
             self.epoch += 1;
         }
-        // ブロックが広がると拡大の上限が下がる。ステータスと次の +/- が、実際の倍率から始まるように
+        // A wider block lowers the zoom limit. Clamp so that the status line and the next +/- start from
+        // the actual zoom
         if let Zoom::Width(f) = &mut self.zoom {
             *f = f.min(self.layout.max_zoom);
         }
@@ -1000,19 +1030,19 @@ impl App {
     fn reload(&mut self) -> anyhow::Result<()> {
         self.dirty = true;
         let doc = Doc::open(&self.path, true)
-            .context("再読み込みできません")
+            .context("cannot reload")
             .inspect_err(|e| self.msg = Err(format!("{e:#}")))?;
         self.doc = doc;
         self.epoch += 1;
-        self.sel = None; // 文字の位置が変わる
-        // 一致の位置が変わるので検索し直す。いまの一致は分からなくなる
+        self.sel = None; // the text moves
+        // The matches move, so search again. The current match is lost
         if !self.search.query.is_empty() {
             self.search.hits = self.doc.search(&self.search.query);
             self.search.cur = None;
         }
         self.reloads += 1;
         self.relayout();
-        self.msg = Ok(format!("再読み込み（{} 回目）", self.reloads));
+        self.msg = Ok(format!("reloaded (#{})", self.reloads));
         Ok(())
     }
 
@@ -1024,7 +1054,7 @@ impl App {
         self.dirty = false;
         self.status_dirty = false;
         let mut out = String::new();
-        // リサイズの直後（レイアウトがまだ前の大きさのもの）は画像を置かず、ステータスだけ描く
+        // Right after a resize (the layout is still for the old size) place no images, only the status line
         let (vw, vh) = view(self.size, self.cell);
         if (self.layout.view_w, self.layout.view_h) == (vw, vh) {
             self.draw_pages(&mut out);
@@ -1038,7 +1068,8 @@ impl App {
         let shown: Vec<usize> = vis.iter().map(|v| v.page).collect();
         let budget = u64::from(self.cfg.graphics.budget_mb) * 1_000_000;
         let keep = self.layout.keep(&shown, budget, AHEAD);
-        // 端末に置く量を上限以下に保つ: 範囲外の画像と、見えていない古い画像を消す（古いものは先読みで送り直す）
+        // Keep what the terminal holds under the budget: delete images out of range and stale images that
+        // are not visible (stale ones are resent by prefetching)
         let drop: Vec<usize> = self
             .imgs
             .keys()
@@ -1052,12 +1083,12 @@ impl App {
         for &p in self.placed.iter().filter(|p| !shown.contains(p)) {
             *out += &kitty::unplace(p);
         }
-        // 見えているページで、まだ送っていないものと古いものを送ってから配置する（同じ ID は置き換わる）
+        // Send visible pages that are unsent or stale, then place them (the same ID replaces the old image)
         for &p in &shown {
             if !self.fresh(p) {
                 match self.transmit(p) {
                     Ok(s) => *out += &s,
-                    Err(e) => self.msg = Err(format!("p.{} を描けません: {e:#}", p + 1)),
+                    Err(e) => self.msg = Err(format!("cannot draw p.{}: {e:#}", p + 1)),
                 }
             }
         }
@@ -1075,28 +1106,29 @@ impl App {
         self.todo = keep.into_iter().filter(|p| !self.fresh(*p)).collect();
     }
 
-    /// 入力がないときに、先読みを 1 枚だけ送る
+    /// While there is no input, send one prefetched page
     fn prefetch(&mut self) {
         let Some(p) = self.todo.pop_front() else {
             return;
         };
         match self.transmit(p) {
             Ok(s) => term::write(&s),
-            // 描き直すと同じページをまた先読みして失敗し続けるので、ステータスだけ書き直す
+            // A full redraw would prefetch the same page again and keep failing, so rewrite only the
+            // status line
             Err(e) => {
-                self.msg = Err(format!("p.{} を描けません: {e:#}", p + 1));
+                self.msg = Err(format!("cannot draw p.{}: {e:#}", p + 1));
                 self.status_dirty = true;
             }
         }
     }
 
-    /// ラスタライズして、転送する APC を返す
+    /// Rasterize and return the APC that transmits the image
     fn transmit(&mut self, p: usize) -> anyhow::Result<String> {
         let marks = self.marks(p);
         let png = self.doc.render(p, self.layout.scale, self.dark, &marks)?;
         let s = match &self.dir {
             Some(d) => {
-                // 書きかけのファイルを端末に読ませないよう、別名で書いてから置き換える
+                // Write under another name and rename, so the terminal never reads a half-written file
                 let (tmp, path) = (d.join(format!("{p}.tmp")), d.join(format!("{p}.png")));
                 std::fs::write(&tmp, &png.data)?;
                 std::fs::rename(&tmp, &path)?;
@@ -1126,18 +1158,21 @@ impl App {
             return;
         }
         if !msg.starts_with("ENOENT") {
-            // 描き直すと同じエラーが返り続けることがあるので、ステータスだけ書き直す
-            self.msg = Err(format!("p.{} の画像: {msg}", page + 1));
+            // A full redraw may keep getting the same error back, so rewrite only the status line
+            self.msg = Err(format!("image of p.{}: {msg}", page + 1));
             self.status_dirty = true;
             return;
         }
-        // 端末に消されていた（Rex の画像の保存量の上限など）。次の描画で送り直す
+        // The terminal deleted it (Rex's limit on stored images, etc.). Resend on the next draw
         if self.imgs.remove(&page).is_some() {
             self.lost += 1;
             if self.lost <= MAX_RESEND {
                 self.dirty = true;
             } else {
-                self.msg = Err("端末に画像を消され続けています（graphics.budget_mb か max_width を下げてください）".into());
+                self.msg = Err(
+                    "the terminal keeps deleting images (lower graphics.budget_mb or graphics.max_width)"
+                        .into(),
+                );
                 self.status_dirty = true;
             }
         }
@@ -1145,21 +1180,21 @@ impl App {
 
     fn status(&self) -> String {
         let row = self.size.rows.max(1);
-        // 最下行の右端には書かない（幅を読み違えても画面がずれないように）
+        // Never write the last column of the bottom row (so a misjudged width cannot scroll the screen)
         let cols = (self.size.cols as usize).saturating_sub(1);
         let slash = |back: bool| if back { '?' } else { '/' };
         if let Some((back, q)) = &self.prompt {
-            // 入力中は検索語だけを出し、その後ろにカーソルを見せる
+            // While typing, show only the query, with the cursor after it
             let (s, _) = term::fit(&format!("{}{q}", slash(*back)), cols);
             return format!("\x1b[{row};1H\x1b[2K{s}\x1b[?25h");
         }
         let cur = self.page() + 1;
         let zoom = match self.zoom {
-            Zoom::Page => "全体".to_string(),
-            Zoom::Width(f) if (f - 1.0).abs() < 0.001 => "幅合わせ".to_string(),
+            Zoom::Page => "fit page".to_string(),
+            Zoom::Width(f) if (f - 1.0).abs() < 0.001 => "fit width".to_string(),
             Zoom::Width(f) => format!("{:.0}%", f * 100.0),
         };
-        let dark = if self.dark { "  反転" } else { "" };
+        let dark = if self.dark { "  dark" } else { "" };
         let s = &self.search;
         let found = if s.hits.is_empty() || s.hidden {
             String::new()
@@ -1243,25 +1278,25 @@ mod tests {
 
     #[test]
     fn next_hit_starts_from_view_top_and_wraps() {
-        // 一致の上端（文書の順。2 段組では上へ戻ることがある）
+        // Tops of the matches (document order; two-column layouts can go back up)
         let tops = [100, 500, 300, 900];
-        // いまの一致がなければ、上端 400 より下の最初（500）/ 上の最後（300）
+        // Without a current match: the first below the top 400 (500) / the last above it (300)
         assert_eq!(next_hit(&tops, None, 400, 1), Some((1, false)));
         assert_eq!(next_hit(&tops, None, 400, -1), Some((2, false)));
-        // 上端ちょうどは前方に入れる
+        // A match exactly at the top counts as forward
         assert_eq!(next_hit(&tops, None, 500, 1), Some((1, false)));
-        // 回数つき
+        // With a count
         assert_eq!(next_hit(&tops, None, 400, 3), Some((3, false)));
         assert_eq!(next_hit(&tops, None, 400, -2), Some((1, false)));
-        // 下にも上にもなければ折り返す
+        // Wrap when there is nothing below / above
         assert_eq!(next_hit(&tops, None, 950, 1), Some((0, true)));
         assert_eq!(next_hit(&tops, None, 50, -1), Some((3, true)));
-        // いまの一致からは前後の番号へ。端で折り返す
+        // From the current match, to the neighboring index; wrap at the ends
         assert_eq!(next_hit(&tops, Some(1), 0, 1), Some((2, false)));
         assert_eq!(next_hit(&tops, Some(3), 0, 1), Some((0, true)));
         assert_eq!(next_hit(&tops, Some(0), 0, -1), Some((3, true)));
         assert_eq!(next_hit(&tops, Some(2), 0, 6), Some((0, true)));
-        // 1 つだけなら自分に戻る。一致がなければ None
+        // A single match comes back to itself; no matches gives None
         assert_eq!(next_hit(&[10], Some(0), 0, 1), Some((0, true)));
         assert_eq!(next_hit(&[], None, 0, 1), None);
     }
@@ -1277,15 +1312,15 @@ mod tests {
                 Action::Page(7)
             ]
         );
-        // g のあとに別のキーなら何もせず、待ちを捨てる
+        // Another key after g does nothing and drops the pending g
         assert_eq!(feed("gjj"), vec![Action::Lines(1)]);
-        // 0 だけでは数値プレフィックスにならない。Esc で数値を捨てる
+        // A lone 0 is not a count prefix. Esc drops the count
         assert_eq!(feed("0j"), vec![Action::Lines(1)]);
         assert_eq!(feed("5\x1bj"), vec![Action::Lines(1)]);
         assert_eq!(feed("g\x1bj"), vec![Action::Lines(1)]);
-        // 入力途中でなければ、Esc は検索の強調を隠す
+        // With nothing pending, Esc hides the search highlights
         assert_eq!(feed("\x1bj"), vec![Action::Unmark, Action::Lines(1)]);
-        // gs と Enter は逆方向 SyncTeX（数値プレフィックスは捨てる）
+        // gs and Enter are inverse search (the count prefix is dropped)
         assert_eq!(feed("gs\r3gs"), vec![Action::Inverse; 3]);
     }
 
@@ -1305,12 +1340,12 @@ mod tests {
         let t = Instant::now();
         let ms = |n| t + Duration::from_millis(n);
         let mut c = Clicks::default();
-        // 0.5 秒以内に、縦横とも 16 px 以内で 2 回押すとダブルクリック。3 回目は数え直す
+        // Two presses within 0.5 s and within 16 px both ways are a double-click; a third starts over
         assert!(!c.press(t, 100, 100, 16));
         assert!(c.press(ms(400), 116, 84, 16));
         assert!(!c.press(ms(500), 100, 100, 16));
         assert!(c.press(ms(1000), 100, 100, 16));
-        // 間が 0.5 秒を超える、離れている、のどちらも 1 回目として数え直す
+        // A gap over 0.5 s, or a press too far away, counts as a new first press
         assert!(!c.press(ms(2000), 100, 100, 16));
         assert!(!c.press(ms(2501), 100, 100, 16));
         assert!(!c.press(ms(2600), 117, 100, 16));
@@ -1325,15 +1360,15 @@ mod tests {
     fn jumps_go_back_and_forward() {
         let mut j = Jumps::default();
         assert_eq!(j.back(at(0), 1), None);
-        j.record(at(1)); // 1 から G で 9 へ
-        j.record(at(9)); // 9 から 5G で 5 へ
+        j.record(at(1)); // G from 1 to 9
+        j.record(at(9)); // 5G from 9 to 5
         assert_eq!(j.back(at(5), 1), Some(at(9)));
         assert_eq!(j.back(at(9), 1), Some(at(1)));
         assert_eq!(j.back(at(1), 1), None);
         assert_eq!(j.forward(1), Some(at(9)));
         assert_eq!(j.forward(1), Some(at(5)));
         assert_eq!(j.forward(1), None);
-        // 戻った位置から新しく飛ぶと、先の履歴は捨てる
+        // A new jump after going back drops the history ahead
         j.back(at(5), 2);
         j.record(at(1));
         assert_eq!(j.forward(1), None);

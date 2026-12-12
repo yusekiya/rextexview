@@ -1,6 +1,6 @@
-//! 端末の入出力。raw モードと画素サイズの取得だけ crossterm に任せ、入力（キー、SGR マウス、フォーカスの出入り、
-//! Kitty graphics の応答）は stdin のバイト列を自前で解釈する。crossterm 0.29 の SGR マウスのパーサは、
-//! Rex が送る 0 始まりの画素座標で異常終了するため。
+//! Terminal input and output. Only raw mode and the pixel size come from crossterm; input (keys, SGR mouse,
+//! focus in/out, Kitty graphics replies) is parsed here from the stdin bytes, because crossterm 0.29's SGR
+//! mouse parser panics on the 0-based pixel coordinates that Rex sends.
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -13,21 +13,21 @@ use crate::kitty;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Key(char),
-    /// ホイール。上が -1、下が +1
+    /// Wheel. -1 is up, +1 is down
     Wheel(i32),
-    /// 左ボタンを押した位置（画素、0 始まり。SGR-Pixels 1016）
+    /// Left button pressed at this position (pixels, 0-based; SGR-Pixels 1016)
     Press(u32, u32),
-    /// 左ボタンを押したまま動かした位置（モード 1002）
+    /// Moved to this position with the left button held (mode 1002)
     Drag(u32, u32),
-    /// 左ボタンを離した
+    /// Left button released
     Release,
-    /// フォーカスを得た（true）、失った（false）
+    /// Focus gained (true) or lost (false)
     Focus(bool),
-    /// Kitty graphics の応答（ページ, メッセージ）
+    /// Kitty graphics reply (page, message)
     Kitty(usize, String),
 }
 
-/// 端末の大きさ（セル数と画素）
+/// Terminal size (in cells and pixels)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
     pub cols: u32,
@@ -47,29 +47,29 @@ impl Size {
         })
     }
 
-    /// セルの画素サイズ (幅, 高さ)。画素を返さない端末では None
+    /// Cell size in pixels (width, height). None on terminals that do not report pixels
     pub fn cell(&self) -> Option<(u32, u32)> {
         (self.w > 0 && self.h > 0 && self.cols > 0 && self.rows > 0)
             .then(|| (self.w / self.cols, self.h / self.rows))
     }
 }
 
-/// 画面の文字と画像の配置を消す。`ESC[2J` は libghostty で画像のデータまで消すので使わない
+/// Clears the text and image placements on screen. `ESC[2J` is not used: libghostty also deletes the image data with it
 pub const CLEAR: &str = "\x1b[H\x1b[J";
 
-/// クリップボードにコピーする OSC 52。Rex 固有ではない（Ghostty なども受け付ける）
+/// OSC 52 to copy to the clipboard. Not specific to Rex (Ghostty and others accept it too)
 pub fn osc52(text: &str) -> String {
     format!("\x1b]52;c;{}\x1b\\", B64.encode(text))
 }
 
-/// 端末へ書いて flush する
+/// Writes to the terminal and flushes
 pub fn write(s: &str) {
     let mut o = std::io::stdout().lock();
     let _ = o.write_all(s.as_bytes());
     let _ = o.flush();
 }
 
-/// 表示幅（ASCII は 1、それ以外は 2 と数える）が cols を超えないように切り、切ったあとの幅も返す
+/// Cuts s so its display width (1 for ASCII, 2 for anything else) does not exceed cols, and returns the resulting width too
 pub fn fit(s: &str, cols: usize) -> (String, usize) {
     let mut w = 0;
     let mut r = String::new();
@@ -86,7 +86,7 @@ pub fn fit(s: &str, cols: usize) -> (String, usize) {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// raw モード、代替画面、マウスとフォーカスの報告。drop とパニックで元に戻す。
+/// Raw mode, the alternate screen, and mouse and focus reporting. Restored on drop and on panic.
 pub struct Guard;
 
 impl Guard {
@@ -98,9 +98,9 @@ impl Guard {
             restore();
             prev(info);
         }));
-        // 代替画面、カーソルを隠す、自動折り返しをやめる（最下行からはみ出して画面がずれないように）、
-        // マウス（押す・離す 1000、押している間の動き 1002、SGR 1006、画素座標 1016）、フォーカスの出入り（1004）、
-        // Kitty のキーボード拡張（CSI > 1 u。Rex は従来の送り方では Ctrl-i を送らないため）
+        // Alternate screen, hidden cursor, no auto-wrap (so overflowing the last row does not scroll the screen),
+        // mouse (press/release 1000, motion while pressed 1002, SGR 1006, pixel coordinates 1016), focus in/out (1004),
+        // Kitty keyboard protocol (CSI > 1 u, because Rex does not send Ctrl-i in the legacy encoding)
         write(&format!(
             "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016h\x1b[?1004h\x1b[>1u{CLEAR}"
         ));
@@ -123,7 +123,7 @@ impl Drop for Guard {
     }
 }
 
-/// stdin を読むスレッドを起こし、解釈したイベントを wrap して送る
+/// Starts the thread that reads stdin, and sends the parsed events wrapped with wrap
 pub fn spawn_reader<T: Send + 'static>(tx: Sender<T>, wrap: fn(Event) -> T) {
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
@@ -139,7 +139,7 @@ pub fn spawn_reader<T: Send + 'static>(tx: Sender<T>, wrap: fn(Event) -> T) {
             let used = parse(&buf, &mut evs);
             buf.drain(..used);
             if buf.len() > 65536 {
-                buf.clear(); // 終わらないシーケンスは捨てる
+                buf.clear(); // drop a sequence that never ends
             }
             for e in evs.drain(..) {
                 if tx.send(wrap(e)).is_err() {
@@ -150,13 +150,14 @@ pub fn spawn_reader<T: Send + 'static>(tx: Sender<T>, wrap: fn(Event) -> T) {
     });
 }
 
-/// buf の先頭から解釈できたものを evs に積み、消費したバイト数を返す。途中で切れたシーケンスは次の読み込みまで残す。
+/// Pushes what can be parsed from the start of buf onto evs and returns the number of bytes consumed.
+/// A sequence cut off in the middle is kept for the next read.
 pub fn parse(buf: &[u8], evs: &mut Vec<Event>) -> usize {
     let mut i = 0;
     while i < buf.len() {
         let rest = &buf[i..];
         i += match (rest[0], rest.get(1)) {
-            // 読み込みの末尾の ESC は Esc キー
+            // an ESC at the end of a read is the Esc key
             (0x1b, None) => {
                 evs.push(Event::Key('\x1b'));
                 1
@@ -177,7 +178,7 @@ pub fn parse(buf: &[u8], evs: &mut Vec<Event>) -> usize {
                 }
                 n + 4
             }
-            // SS3（アプリケーションモードの矢印キーなど）は読み捨てる
+            // SS3 (arrow keys in application mode and the like) is discarded
             (0x1b, Some(b'O')) if rest.len() < 3 => return i,
             (0x1b, Some(b'O')) => 3,
             (b, _) if b < 0x80 => {
@@ -204,8 +205,9 @@ pub fn parse(buf: &[u8], evs: &mut Vec<Event>) -> usize {
     i
 }
 
-/// ESC [ の後ろ（終端文字を含む）。SGR マウスは `< ボタン ; x ; y M`（押す・動き）/ `m`（離す）で、
-/// 修飾キー（4, 8, 16）を除いて 0 が左ボタン、32 が左ボタンを押したままの動き、64 / 65 がホイール。ほかのボタンは捨てる
+/// What follows ESC [ (including the final byte). SGR mouse is `< button ; x ; y M` (press, motion) / `m` (release);
+/// ignoring the modifiers (4, 8, 16), 0 is the left button, 32 is motion with the left button held, 64 / 65 are the wheel.
+/// Other buttons are discarded
 fn csi(s: &str, evs: &mut Vec<Event>) {
     let mouse: Option<Vec<u32>> = s
         .strip_prefix('<')
@@ -226,8 +228,9 @@ fn csi(s: &str, evs: &mut Vec<Event>) {
     });
 }
 
-/// Kitty のキーボード拡張のキー `コード[;修飾]`（u の前）を、従来の送り方と同じ文字にする（Ctrl-i → Tab、Ctrl-[ と Esc → ESC など）。
-/// 修飾なしと、Ctrl + 英字・`@ [ \ ] ^ _` だけを扱い、ほかは捨てる。修飾の Caps Lock（64）と Num Lock（128）は見ない
+/// Turns a Kitty keyboard protocol key `code[;modifiers]` (before the u) into the same char as the legacy encoding
+/// (Ctrl-i → Tab, Ctrl-[ and Esc → ESC, and so on). Only unmodified keys and Ctrl + a letter or `@ [ \ ] ^ _` are
+/// handled; others are discarded. The Caps Lock (64) and Num Lock (128) modifiers are ignored
 fn key_u(s: &str) -> Option<char> {
     let (code, mods) = s.split_once(';').unwrap_or((s, "1"));
     let code: u32 = code.split(':').next()?.parse().ok()?;
@@ -272,7 +275,7 @@ mod tests {
 
     #[test]
     fn kitty_keyboard_keys_become_legacy_chars() {
-        // Ctrl-i, Esc, Ctrl-o, Ctrl-c（Num Lock つき）, Alt-i（捨てる）, 修飾なしの j, 照会の応答（捨てる）, Ctrl-[
+        // Ctrl-i, Esc, Ctrl-o, Ctrl-c (with Num Lock), Alt-i (discarded), plain j, a query reply (discarded), Ctrl-[
         let (e, n) = run(
             b"\x1b[105;5u\x1b[27u\x1b[111;5u\x1b[99;133u\x1b[105;3u\x1b[106u\x1b[?1u\x1b[91;5u",
         );
@@ -299,7 +302,7 @@ mod tests {
 
     #[test]
     fn sgr_mouse_wheel_with_zero_coordinates() {
-        // Rex の SGR-Pixels は 0 始まり。座標 0 でも落ちない
+        // Rex's SGR-Pixels is 0-based. Coordinate 0 must not crash
         let (e, n) = run(b"\x1b[<64;0;0M\x1b[<65;436;129M\x1b[<0;10;10M\x1b[<0;10;10m");
         assert_eq!(n, 46);
         assert_eq!(
@@ -311,14 +314,14 @@ mod tests {
                 Event::Release
             ]
         );
-        // Shift 付きのホイールも同じ
+        // the wheel with Shift is the same
         assert_eq!(run(b"\x1b[<69;1;1M").0, vec![Event::Wheel(1)]);
     }
 
     #[test]
     fn sgr_mouse_left_press_drag_release() {
-        // 左端・上端の 0 と、Ctrl 付きの押す、左ボタンのドラッグ（32）と離す（m）。
-        // 右ボタン（2）、右ボタンのドラッグ（34）、右ボタンを離す、座標の欠けたものは捨てる
+        // 0 at the left and top edges, a press with Ctrl, a left-button drag (32) and release (m).
+        // The right button (2), a right-button drag (34), a right-button release and a sequence missing a coordinate are discarded
         let (e, _) = run(
             b"\x1b[<0;0;0M\x1b[<16;5;7M\x1b[<2;1;1M\x1b[<32;3;4M\x1b[<34;3;3M\x1b[<2;1;1m\x1b[<0;3;3m\x1b[<0;3M",
         );
@@ -361,10 +364,10 @@ mod tests {
 
     #[test]
     fn escape_key() {
-        // 末尾の ESC は Esc キー。ESC の後ろに普通の文字が続けば Esc とその文字
+        // a trailing ESC is the Esc key. ESC followed by a plain char is Esc and that char
         assert_eq!(run(b"\x1b"), (vec![Event::Key('\x1b')], 1));
         assert_eq!(run(b"\x1bj").0, vec![Event::Key('\x1b'), Event::Key('j')]);
-        // 矢印キー（CSI / SS3）は読み捨てる
+        // arrow keys (CSI / SS3) are discarded
         assert_eq!(run(b"\x1b[A\x1bOBk"), (vec![Event::Key('k')], 7));
     }
 

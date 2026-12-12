@@ -1,5 +1,5 @@
-//! MuPDF: 文書を開く、ページの大きさ、PNG へのラスタライズ（強調矩形、順方向の丸、色反転）、テキスト検索、文章の選択、
-//! SyncTeX の座標の行列。
+//! MuPDF: opening documents, page sizes, rasterizing to PNG (highlight rects, the forward search dot,
+//! color inversion), text search, text selection, and the matrix for SyncTeX coordinates.
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -12,32 +12,33 @@ use crate::layout;
 
 pub use mupdf::Rect;
 
-/// 矩形（pt）に描く強調。
-/// Tint はその色を画素に掛ける（乗算）ので、白地はこの色に、黒い文字は黒のままになる。ダークモードでは反転して、補色の地に白い文字になる。
-/// Dot は矩形に内接する半透明の赤い丸（順方向 SyncTeX）。色の反転のあとに描くので、ダークモードでも赤
+/// Highlight drawn on a rect (pt).
+/// Tint multiplies the pixels by its color, so a white background takes this color and black text stays black.
+/// In dark mode the inversion turns it into white text on the complementary color.
+/// Dot is a translucent red dot inscribed in the rect (forward search). It is drawn after the inversion, so it stays red in dark mode
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mark {
     Tint([u8; 3]),
     Dot,
 }
-/// 検索の一致（淡い黄。反転すると紺）、いまの一致（濃い橙。反転すると青）
+/// Search matches (pale yellow; navy when inverted) and the current match (deep orange; blue when inverted)
 pub const HIT: Mark = Mark::Tint([255, 240, 120]);
 pub const CUR: Mark = Mark::Tint([255, 140, 0]);
-/// 文章の選択（淡い青。反転すると茶色）
+/// Text selection (pale blue; brown when inverted)
 pub const SEL: Mark = Mark::Tint([170, 210, 255]);
-/// 丸の色と不透明度
+/// Color and opacity of the dot
 const DOT_RGB: [u8; 3] = [255, 0, 0];
 const DOT_ALPHA: f32 = 0.5;
 
 pub struct Doc {
     doc: PdfDocument,
-    /// 各ページの大きさ（pt）。MuPDF のページ境界（CropBox。回転も反映される）
+    /// Size of each page (pt): MuPDF's page bounds (the CropBox, with rotation applied)
     pub sizes: Vec<(f32, f32)>,
-    /// 読み込んだときのファイルの更新時刻と大きさ
+    /// Modification time and size of the file when it was read
     pub stamp: Stamp,
 }
 
-/// ファイルの更新時刻と大きさ。書き換わったかを見るのに使う
+/// Modification time and size of a file, used to tell whether it was rewritten
 pub type Stamp = Option<(Option<SystemTime>, u64)>;
 
 pub fn stamp(path: &Path) -> Stamp {
@@ -46,36 +47,36 @@ pub fn stamp(path: &Path) -> Stamp {
         .map(|m| (m.modified().ok(), m.len()))
 }
 
-/// ラスタライズした 1 ページ
+/// One rasterized page
 pub struct Png {
     pub data: Vec<u8>,
     pub w: u32,
     pub h: u32,
 }
 
-/// 検索の 1 つの一致。矩形は pt（ページの左上原点）で 1 つ以上。行をまたぐと複数になる
+/// One search match: one or more rects in pt (origin at the page's top left); a match across lines has several
 pub struct Hit {
     pub page: usize,
     pub rects: Vec<Rect>,
 }
 
 impl Doc {
-    /// PDF をメモリに読んでから開く。開いたあとで latexmk が同じファイルを書き換えても、表示中の文書は壊れない。
-    /// `strict` なら、末尾の `%%EOF` がない PDF（書き込みの途中）を開かない。
+    /// Reads the PDF into memory before opening it, so the document on screen survives latexmk rewriting the file later.
+    /// With `strict`, a PDF without a trailing `%%EOF` (still being written) is not opened.
     pub fn open(path: &Path, strict: bool) -> anyhow::Result<Doc> {
         let stamp = stamp(path);
-        let bytes = std::fs::read(path).context("読めません")?;
+        let bytes = std::fs::read(path).context("cannot read")?;
         if strict
             && !bytes[bytes.len().saturating_sub(1024)..]
                 .windows(5)
                 .any(|w| w == b"%%EOF")
         {
-            bail!("PDF の書き込みが終わっていません");
+            bail!("the PDF is still being written");
         }
-        let doc = PdfDocument::from_bytes(&bytes).context("開けません")?;
+        let doc = PdfDocument::from_bytes(&bytes).context("cannot open")?;
         let n = doc.page_count()?;
         if n == 0 {
-            bail!("ページがありません");
+            bail!("no pages");
         }
         let mut sizes = Vec::with_capacity(n as usize);
         for p in 0..n {
@@ -85,7 +86,7 @@ impl Doc {
         Ok(Doc { doc, sizes, stamp })
     }
 
-    /// 倍率 `scale`（px / pt）でラスタライズし、PNG にする。`marks` の矩形（pt）を強調し、`dark` なら色を反転する
+    /// Rasterizes at `scale` (px / pt) into a PNG, highlighting the rects of `marks` (pt) and inverting colors if `dark`
     pub fn render(
         &self,
         page: usize,
@@ -120,8 +121,8 @@ impl Doc {
         })
     }
 
-    /// 全ページを検索し、一致を文書の順（ページ順、ページの中は MuPDF の順）に返す。大文字と小文字は区別しない。
-    /// 行末のハイフンで分けられた語も一致させる（DEHYPHENATE）。読めないページは飛ばす
+    /// Searches every page and returns the matches in document order (by page, then MuPDF's order within a page).
+    /// Case-insensitive. Words split by a hyphen at a line end also match (DEHYPHENATE). Unreadable pages are skipped
     pub fn search(&self, query: &str) -> Vec<Hit> {
         let mut hits = Vec::new();
         for page in 0..self.sizes.len() {
@@ -140,7 +141,7 @@ impl Doc {
         hits
     }
 
-    /// 選択に使う、ページの文字
+    /// The characters of a page, for selection
     pub fn text(&self, page: usize) -> anyhow::Result<Text> {
         let pg = self.doc.load_page(page as i32)?;
         let mut lines = Vec::new();
@@ -156,7 +157,7 @@ impl Doc {
         Ok(Text(lines))
     }
 
-    /// SyncTeX の座標から MuPDF のページ座標への行列（layout::synctex_matrix）。ページを読めなければ、ずれなしとみなす
+    /// Matrix from SyncTeX coordinates to MuPDF page coordinates (layout::synctex_matrix). If the page cannot be read, assumes no offset
     pub fn synctex_matrix(&self, page: usize) -> Matrix {
         let m = || -> Result<_, mupdf::Error> {
             let pg = self.doc.load_pdf_page(page as i32)?;
@@ -166,16 +167,17 @@ impl Doc {
     }
 }
 
-/// 1 文字: MuPDF の四隅（ll・lr が底辺の左右、ul・ur が上辺の左右。pt）、大きさ（pt）、文字
+/// One character: MuPDF's quad (ll and lr are the left and right of the bottom edge, ul and ur of the top edge; pt),
+/// its size (pt), and the character
 type Ch = (Quad, f32, char);
 
-/// 1 ページの文字。MuPDF の行（出力行）ごとに、読む順に並ぶ（ドラッグの間は読み直さない）。
-/// 選び方は MuPDF の fz_highlight_selection と同じ（stext-search.c）。mupdf 0.8 の highlight_selection は、
-/// 共有参照で受けた矩形の配列に書き込む（Rust では未定義動作）ので使わない
+/// The characters of one page, grouped by MuPDF line (output line) in reading order (not reread during a drag).
+/// Selection works like MuPDF's fz_highlight_selection (stext-search.c). mupdf 0.8's highlight_selection is not used
+/// because it writes into a rect array received through a shared reference (undefined behavior in Rust)
 pub struct Text(Vec<Vec<Ch>>);
 
 impl Text {
-    /// 点 a から b（pt）までの文字を読む順に選ぶ。出力行ごとに (選んだ文字を囲む矩形, 文字)
+    /// Selects the characters from point a to b (pt) in reading order. Per output line: (rect around the selected characters, text)
     pub fn select(&self, a: (f32, f32), b: (f32, f32)) -> Vec<(Rect, String)> {
         let (i, j) = (self.closest(a.into()), self.closest(b.into()));
         let (i, j, mut n) = (i.min(j), i.max(j), 0);
@@ -191,10 +193,12 @@ impl Text {
         out
     }
 
-    /// 点 q にいちばん近い文字の境目（ページの文字の通し番号。MuPDF の find_closest_in_page と find_closest_in_line）。
-    /// 行は、行の帯（縦の中央から大きさの半分まで）に q が入るものを、行の端からの横の距離で選ぶ（行の中なら 0）。
-    /// どの帯にも入らなければ、行の線分からの距離で選ぶ（同じなら後ろの行）。MuPDF は帯の外を縦の距離だけで比べるので、
-    /// 2 段組で左の段の行の間を通ると、同じ高さの右の段の行へ飛ぶ。それを避けるため横の距離も足した
+    /// The character boundary closest to point q (an index over the page's characters; MuPDF's find_closest_in_page and
+    /// find_closest_in_line). Among lines whose band (half the size above and below the vertical center) contains q, the
+    /// line is chosen by horizontal distance from its ends (0 inside the line). If q is in no band, the line is chosen by
+    /// distance from its segment (the later line on a tie). MuPDF compares only the vertical distance outside the bands,
+    /// so in two columns, passing between lines of the left column jumps to the right column's line at the same height.
+    /// The horizontal distance is added to avoid that
     fn closest(&self, q: Point) -> usize {
         let (mut best, mut at, mut n) = ((true, f32::MAX), None, 0);
         for l in &self.0 {
@@ -213,7 +217,7 @@ impl Text {
             n += l.len();
         }
         let Some((l, n)) = at else { return 0 };
-        // 行の上なら行の頭、下なら行の終わり。行の中なら、いちばん近い文字の左端か右端（同じなら前）
+        // Above the line: its start; below: its end. Inside: the nearest left or right edge of a character (the earlier on a tie)
         let (d, h, p1, _) = frame(l);
         match along(Point::new(-d.y, d.x), p1, q) {
             v if v < -h => n,
@@ -227,7 +231,8 @@ impl Text {
     }
 }
 
-/// 行の向き（底辺の向きの単位ベクトル。幅のある最初の文字から）、いちばん大きい文字の大きさの半分、行の頭と終わりの縦の中点
+/// Direction of the line (unit vector along the bottom edge, from the first character with a width), half the largest
+/// character size, and the vertical midpoints of the line's start and end
 fn frame(l: &[Ch]) -> (Point, f32, Point, Point) {
     let mut d = l.iter().map(|c| (c.0.lr - c.0.ll).unit());
     let d = d
@@ -239,13 +244,13 @@ fn frame(l: &[Ch]) -> (Point, f32, Point, Point) {
     (d, h, mid(f.ll, f.ul), mid(e.lr, e.ur))
 }
 
-/// o から q までを、向き d に測った長さ（符号つき）
+/// Signed length from o to q, measured along direction d
 fn along(d: Point, o: Point, q: Point) -> f32 {
     d.x * (q.x - o.x) + d.y * (q.y - o.y)
 }
 
-/// 選んだ行をつなぐ。和文で終わる行と `-` で終わる行（`two-column` を壊さない）はそのまま、ほかの行は空白でつなぐ。
-/// 行の前後の空白は除き、空の行は飛ばす
+/// Joins selected lines. Lines ending in Japanese text or in `-` (so `two-column` stays intact) are joined directly,
+/// other lines with a space. Leading and trailing spaces are trimmed and empty lines skipped
 pub fn join<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
     let mut out = String::new();
     for l in lines.into_iter().map(str::trim).filter(|l| !l.is_empty()) {
@@ -257,13 +262,14 @@ pub fn join<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
     out
 }
 
-/// 和文の文字: CJK の部首・記号と句読点・かな・漢字（U+2E80〜U+9FFF）、互換漢字（U+F900〜U+FAFF）、
-/// 全角・半角形（U+FF00〜U+FFEF。全角の括弧や英数字、半角カナ）、拡張漢字（U+20000〜U+3FFFF）
+/// CJK characters: CJK radicals, symbols and punctuation, kana and kanji (U+2E80 to U+9FFF), compatibility ideographs
+/// (U+F900 to U+FAFF), halfwidth and fullwidth forms (U+FF00 to U+FFEF: fullwidth brackets and alphanumerics,
+/// halfwidth kana), and extension ideographs (U+20000 to U+3FFFF)
 fn wide(c: char) -> bool {
     matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}')
 }
 
-/// 矩形 q（画素）にかかる画素ごとに、f(画素の中心の x, y, 画素の色) を呼ぶ
+/// Calls f(x and y of the pixel center, pixel color) for each pixel that rect q (pixels) covers
 fn paint(pix: &mut Pixmap, q: Rect, mut f: impl FnMut(f32, f32, &mut [u8])) {
     let b = IRect::from(q).intersect(&pix.rect());
     let (n, stride) = (usize::from(pix.n()), pix.stride() as usize);
@@ -277,7 +283,7 @@ fn paint(pix: &mut Pixmap, q: Rect, mut f: impl FnMut(f32, f32, &mut [u8])) {
     }
 }
 
-/// 矩形 r（pt。ラスタライズと同じ行列 m で写す）の画素に色を掛ける
+/// Multiplies the pixels of rect r (pt, mapped by m, the rasterization matrix) by a color
 fn tint(pix: &mut Pixmap, r: Rect, m: &Matrix, rgb: [u8; 3]) {
     paint(pix, r.transform(m), |_, _, px| {
         for (c, k) in px.iter_mut().zip(rgb) {
@@ -286,7 +292,7 @@ fn tint(pix: &mut Pixmap, r: Rect, m: &Matrix, rgb: [u8; 3]) {
     });
 }
 
-/// 矩形 r に内接する丸を、半透明の赤で描く。縁は 1 画素ぶんぼかす
+/// Draws a translucent red dot inscribed in rect r, with an edge blurred over one pixel
 fn dot(pix: &mut Pixmap, r: Rect, m: &Matrix) {
     let q = r.transform(m);
     let (cx, cy) = ((q.x0 + q.x1) / 2.0, (q.y0 + q.y1) / 2.0);
@@ -303,7 +309,7 @@ fn dot(pix: &mut Pixmap, r: Rect, m: &Matrix) {
 mod tests {
     use super::*;
 
-    /// 横書きの行: 左上 (x, y) から、幅 5・高さ 10（大きさ 10）の文字を並べる
+    /// A horizontal line: characters 5 wide and 10 high (size 10), starting at top left (x, y)
     fn line(x: f32, y: f32, s: &str) -> Vec<Ch> {
         let at = |i: usize| x + 5.0 * i as f32;
         let ch = |(i, c)| {
@@ -322,37 +328,37 @@ mod tests {
 
     #[test]
     fn select_in_reading_order() {
-        // 左の段に 2 行、右の段に 1 行（読む順は左の段のあとに右の段）
+        // Two lines in the left column, one in the right (reading order: left column, then right)
         let t = Text(vec![
             line(0.0, 0.0, "abc"),
             line(0.0, 20.0, "de"),
             line(100.0, 0.0, "xyz"),
         ]);
-        // a の左寄りから e の右寄りまで。逆向きでも同じ。矩形は選んだ文字を囲む
+        // From the left part of a to the right part of e, same in reverse. The rect encloses the selected characters
         assert_eq!(texts(&t, (1.0, 5.0), (9.0, 25.0)), ["abc", "de"]);
         assert_eq!(texts(&t, (9.0, 25.0), (1.0, 5.0)), ["abc", "de"]);
         assert_eq!(
             t.select((6.0, 5.0), (14.0, 5.0))[0].0,
             Rect::new(5.0, 0.0, 15.0, 10.0)
         );
-        // 文字の中ほどより右は、その文字の後ろの境目
+        // Right of a character's middle means the boundary after it
         assert_eq!(texts(&t, (4.0, 5.0), (14.0, 5.0)), ["bc"]);
-        // 左の段の下の行から右の段の上の行へ: 左の段の残りと、右の段の頭
+        // From the lower left line to the upper right line: the rest of the left column and the start of the right
         assert_eq!(texts(&t, (6.0, 25.0), (104.0, 5.0)), ["e", "x"]);
-        // 段の間（行を延ばした帯の中）は端の近い行の終わり
+        // Between columns (inside the extended band of a line): the end of the line with the nearer end
         assert_eq!(texts(&t, (1.0, 5.0), (50.0, 5.0)), ["abc"]);
-        // 帯の外は、行の線分に近い行。左の段の行の間なら、同じ高さの右の段の行（後ろ）へ飛ばない
+        // Outside the bands, the line nearest by segment. Between left column lines, no jump to the right column (later) line at the same height
         assert_eq!(texts(&t, (1.0, 5.0), (6.0, 14.5)), ["abc"]);
         assert_eq!(texts(&t, (1.0, 5.0), (1.0, 90.0)), ["abc", "de"]);
         assert_eq!(texts(&t, (1.0, 5.0), (104.0, 90.0)), ["abc", "de", "xyz"]);
-        // 同じ境目なら何も選ばない。文字のないページも
+        // The same boundary selects nothing; so does a page without characters
         assert!(t.select((1.0, 5.0), (2.0, 5.0)).is_empty());
         assert!(Text(vec![]).select((1.0, 5.0), (9.0, 25.0)).is_empty());
     }
 
     #[test]
     fn select_follows_line_direction() {
-        // 下へ進む行（/Rotate 90 のページの横書き）: 底辺は x = 10、上辺は x = 20
+        // A line running downward (horizontal text on a /Rotate 90 page): bottom edge at x = 10, top edge at x = 20
         let p = Point::new;
         let ch = |y: f32, c| {
             let q = Quad::new(p(20.0, y), p(20.0, y + 5.0), p(10.0, y), p(10.0, y + 5.0));
@@ -365,12 +371,12 @@ mod tests {
 
     #[test]
     fn join_lines_by_script() {
-        // 英文の行は空白でつなぐ。行の前後の空白は除き、空の行は飛ばす
+        // English lines are joined with a space; surrounding spaces are trimmed and empty lines skipped
         assert_eq!(
             join(["Pack my box ", "", " with five"]),
             "Pack my box with five"
         );
-        // 和文（句読点、全角の括弧、かな、漢字）で終わる行はそのまま
+        // Lines ending in Japanese (punctuation, fullwidth brackets, kana, kanji) are joined directly
         assert_eq!(
             join([
                 "和文の段落では、",
@@ -380,9 +386,9 @@ mod tests {
             ]),
             "和文の段落では、ソースの改行は（出力では）空白にならない"
         );
-        // 行末の - はそのままつなぐ（two-column を壊さない。sen-tence の - も残る）
+        // A trailing - is joined directly (keeps two-column intact; the - of sen-tence stays too)
         assert_eq!(join(["a two-", "column page"]), "a two-column page");
-        // 英文で終わる行は、次が和文でも空白でつなぐ
+        // A line ending in English is joined with a space even if the next one is Japanese
         assert_eq!(
             join(["日本語と English", "が混ざった行。The quick", "brown"]),
             "日本語と English が混ざった行。The quick brown"

@@ -1,6 +1,6 @@
-//! Rex 連携。Rex 外（`TERM_PROGRAM=rex` と `REX_BLOCK` がない）では何もしない。
-//! ブロックのラベル、OSC 7501（Program Status）、OSC 7577（Program Resume）、`rex` CLI の split / block focus / block rename。
-//! `rex api call` の内部メソッドには依存しない。
+//! Rex integration. Does nothing outside Rex (without `TERM_PROGRAM=rex` and `REX_BLOCK`).
+//! Block labels, OSC 7501 (Program Status), OSC 7577 (Program Resume), and the `rex` CLI's split / block focus /
+//! block rename. Does not depend on the internal methods of `rex api call`.
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -11,13 +11,13 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 
-/// Rex に状態を知らせる間隔の下限（ページ送りが続くときにまとめる）
+/// Minimum interval between status reports to Rex (merges reports while pages keep turning)
 const REPORT: Duration = Duration::from_secs(1);
 
-/// app.rs の spawn / wait で実行する (知らせの文に使う名前, コマンド)
+/// A child process for spawn / wait in app.rs: (name used in messages, command)
 pub type Job = (&'static str, Command);
 
-/// Rex のブロックの中で動いていれば、そのブロックの ID（`REX_BLOCK`）。
+/// The ID of the Rex block this runs in (`REX_BLOCK`), if any.
 pub fn block() -> Option<String> {
     if std::env::var("TERM_PROGRAM").ok()? != "rex" {
         return None;
@@ -25,29 +25,31 @@ pub fn block() -> Option<String> {
     std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty())
 }
 
-/// ブロックのラベル `tex:<PDF のファイル名>`（`rex block focus tex:main.pdf` で引ける）
+/// The block label `tex:<PDF file name>` (so `rex block focus tex:main.pdf` finds it)
 fn label(pdf: &Path) -> String {
     let name = pdf.file_name().unwrap_or_default();
     format!("tex:{}", name.to_string_lossy())
 }
 
-/// `rex block rename`: ブロックのラベルを付け替える
+/// `rex block rename`: changes the block's label
 fn rename(block: &str, label: &str) -> Job {
     let mut c = Command::new("rex");
     c.args(["block", "rename", block, label]);
-    ("rex block rename ", c)
+    ("rex block rename", c)
 }
 
 /// `rex block focus`
 pub fn focus(block: &str) -> Job {
     let mut c = Command::new("rex");
     c.args(["block", "focus", block]);
-    ("rex block focus ", c)
+    ("rex block focus", c)
 }
 
-/// 順方向でビューワが動いていないとき、`rex split` で origin（エディタのブロック）の隣にビューワを開くコマンド。
-/// ビューワは起動した直後に .tex の line 行へ順方向をし、逆方向のあとで origin へフォーカスを戻す。
-/// ビューワは PATH から探さず、自分の実行ファイルの絶対パスで起動する（COMMAND は対話用のシェルの設定を読まない）
+/// The command that opens a viewer next to origin (the editor's block) with `rex split`, for a forward search
+/// when no viewer is running. Right after starting, the viewer runs a forward search to line `line` of the .tex,
+/// and after an inverse search it returns focus to origin.
+/// The viewer is started by the absolute path of this executable, not looked up in PATH (COMMAND does not read
+/// the interactive shell's configuration)
 pub fn launch(cfg: &Config, origin: &str, pdf: &Path, tex: &str, line: u32) -> anyhow::Result<Job> {
     let exe = std::path::absolute(std::env::current_exe()?)?;
     let pdf = std::path::absolute(pdf)?;
@@ -61,26 +63,28 @@ pub fn launch(cfg: &Config, origin: &str, pdf: &Path, tex: &str, line: u32) -> a
     c.arg("--").arg(exe).arg("open").arg(pdf);
     c.args(["--origin-block", origin, "--forward-tex", tex]);
     c.args(["--forward-line", &line.to_string()]);
-    Ok(("rex split ", c))
+    Ok(("rex split", c))
 }
 
-/// Rex の中で動くビューワが Rex に知らせること（OSC 7501 / 7577）
+/// What a viewer running inside Rex reports to Rex (OSC 7501 / 7577)
 pub struct Rex {
-    /// 自分のブロック（`REX_BLOCK`）
+    /// This viewer's block (`REX_BLOCK`)
     pub block: String,
-    /// OSC 7577 のトークンと、再起動で開き直すコマンドの `--page` より前の部分、作業ディレクトリ
+    /// The OSC 7577 token, the part before `--page` of the command that reopens the viewer after a restart,
+    /// and the working directory
     cmd: Option<(String, Vec<String>, String)>,
-    /// 最後に送った状態の文と、次に送ってよい時刻
+    /// The last status message sent, and the earliest time the next one may be sent
     sent: (String, Instant),
 }
 
 impl Rex {
-    /// Rex の中なら作る。再起動で開き直すコマンドは `<自分の絶対パス> open <PDF> [--synctex-dir <DIR>] --page <N>`。
-    /// `OSC7577_TOKEN` は、子プロセスに渡らないよう環境から消す（仕様の推奨。ほかのスレッドを起こす前に呼ぶこと）。
-    /// トークンがないか、UTF-8 でないパスがあれば、OSC 7577 は送らない
+    /// Created only inside Rex. The command that reopens the viewer after a restart is
+    /// `<absolute path of this executable> open <PDF> [--synctex-dir <DIR>] --page <N>`.
+    /// `OSC7577_TOKEN` is removed from the environment so child processes do not get it (as the spec recommends;
+    /// call this before starting other threads). Without a token, or with a path that is not UTF-8, no OSC 7577 is sent
     pub fn new(pdf: &Path, dir: Option<&Path>) -> Option<Rex> {
         let token = std::env::var("OSC7577_TOKEN").ok();
-        // SAFETY: 起動の最初、ほかのスレッドがまだ環境を読んでいないときに呼ぶ
+        // SAFETY: called first thing at startup, before any other thread reads the environment
         unsafe { std::env::remove_var("OSC7577_TOKEN") };
         let abs = |p: &Path| Some(String::from(std::path::absolute(p).ok()?.to_str()?));
         let make = || {
@@ -96,8 +100,9 @@ impl Rex {
         Some(Rex { block, cmd, sent })
     }
 
-    /// 状態（OSC 7501）と、ページ page（1 始まり）で開き直すコマンド（OSC 7577）。msg は状態の文で、
-    /// 前に送ったものと同じか、前に送ってから REPORT たっていなければ None（ページ送りが続くときは、止まってから送る）
+    /// The status (OSC 7501) and the command that reopens the viewer at page `page` (1-based; OSC 7577). msg is the
+    /// status message. None if it equals the last one sent or REPORT has not passed since then (while pages keep
+    /// turning, the report is sent once they stop)
     pub fn report(&mut self, msg: &str, error: bool, page: usize) -> Option<String> {
         if msg == self.sent.0 || Instant::now() < self.sent.1 {
             return None;
@@ -111,17 +116,18 @@ impl Rex {
         Some(s)
     }
 
-    /// 自分のブロックにラベル `tex:<PDF のファイル名>` を付ける（起動したとき）
+    /// Labels this viewer's block `tex:<PDF file name>` (at startup)
     pub fn label_pdf(&self, pdf: &Path) -> Job {
         rename(&self.block, &label(pdf))
     }
 
-    /// `q` で終えたあと、ブロックはシェルに戻るので、ラベルを Rex が新しいシェルのブロックに付ける `shell` にする
+    /// After quitting with `q` the block returns to the shell, so set its label to `shell`, the label Rex gives
+    /// a new shell block
     pub fn label_shell(&self) -> Job {
         rename(&self.block, "shell")
     }
 
-    /// `q` で終わるときに、状態と再起動のコマンドの記録を消す
+    /// When quitting with `q`, clears the status and the recorded restart command
     pub fn bye(&self) -> String {
         let r = self.cmd.as_ref();
         let r = r.map(|(t, ..)| resume(t, std::process::id(), now(), None));
@@ -129,12 +135,12 @@ impl Rex {
     }
 }
 
-/// Unix 秒（OSC 7577 の time。端末は 60 秒ほどの窓で確かめるので、送る直前に求める）
+/// Unix seconds (OSC 7577's time; the terminal checks it against a window of about 60 s, so take it right before sending)
 fn now() -> u64 {
     UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
 }
 
-/// OSC 7501（Program Status）。state は idle か error。msg は 1 行にする（制御文字を除き、長ければ切る）
+/// OSC 7501 (Program Status). state is idle or error. msg is made one line (control chars removed, cut if long)
 fn status(msg: &str, error: bool) -> String {
     let state = if error { "error" } else { "idle" };
     let msg: String = msg.chars().filter(|c| !c.is_control()).take(300).collect();
@@ -142,8 +148,9 @@ fn status(msg: &str, error: bool) -> String {
     format!("\x1b]7501;state={state}:app=rextexview:msg={msg}\x1b\\")
 }
 
-/// OSC 7577（Program Resume）。cmd が Some((argv, cwd)) なら再起動で実行するコマンド、None なら記録を消す（clear=1）。
-/// mac は「mac より前の本体:トークン」の SHA-256 を 16 進 64 文字で書いたもの（HMAC ではない）。トークンは送らない
+/// OSC 7577 (Program Resume). With cmd = Some((argv, cwd)) it is the command to run on restart; None clears the
+/// record (clear=1). mac is the SHA-256 of "<body before mac>:<token>" as 64 hex digits (not an HMAC). The token
+/// itself is never sent
 fn resume(token: &str, pid: u32, time: u64, cmd: Option<(&[String], &str)>) -> String {
     let body = match cmd {
         Some((argv, cwd)) => {
@@ -162,7 +169,7 @@ fn resume(token: &str, pid: u32, time: u64, cmd: Option<(&[String], &str)>) -> S
 mod tests {
     use super::*;
 
-    // Program Resume Protocol の「Examples」にある報告（トークン dummy-token-replace-me、mac は仕様に載っている値）
+    // the reports in the Program Resume Protocol's "Examples" (token dummy-token-replace-me; mac values from the spec)
     const TOKEN: &str = "dummy-token-replace-me";
     const T: u64 = 1795543200;
 

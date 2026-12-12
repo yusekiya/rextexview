@@ -1,5 +1,5 @@
-//! Kitty graphics protocol の APC 文字列を作る（純粋関数）。端末への書き込みは term.rs。
-//! 引数はページ番号（0 始まり）で、画像 ID はページ番号 + 1。1 画像に配置は 1 つ（p=1）なので、配置し直すと同じ配置が置き換わる。
+//! Builds the APC strings of the Kitty graphics protocol (pure functions). Writing to the terminal is in term.rs.
+//! Arguments are page numbers (0-based) and the image ID is the page number + 1. Each image has one placement (p=1), so placing it again replaces that placement.
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -12,19 +12,19 @@ fn apc(body: &str) -> String {
     format!("\x1b_G{body}\x1b\\")
 }
 
-/// ページ（0 始まり）の画像 ID
+/// Image ID of a page (0-based)
 fn id(page: usize) -> u32 {
     page as u32 + 1
 }
 
-/// PNG ファイルのパスを渡す（t=f）。端末（Rex ではそのホストの Rex サーバー）がファイルを読む。
-/// 転送も配置も q=1（エラーのときだけ応答させる）。
+/// Sends the path of a PNG file (t=f). The terminal (in Rex, the Rex server on that host) reads the file.
+/// Both transmit and place use q=1 (reply only on errors).
 pub fn transmit_file(page: usize, path: &Path) -> String {
     let path = B64.encode(path.as_os_str().as_bytes());
     apc(&format!("a=t,f=100,t=f,i={},q=1;{path}", id(page)))
 }
 
-/// PNG を base64 で直送する（t=d）。4096 文字ごとに分け、2 つ目以降は m と q だけを付ける。
+/// Sends the PNG directly as base64 (t=d), in chunks of 4096 characters; chunks after the first carry only m and q.
 pub fn transmit_direct(page: usize, png: &[u8]) -> String {
     let enc = B64.encode(png);
     let head = format!("a=t,f=100,t=d,i={},", id(page));
@@ -32,13 +32,13 @@ pub fn transmit_direct(page: usize, png: &[u8]) -> String {
     for (k, c) in enc.as_bytes().chunks(4096).enumerate() {
         let h = if k == 0 { head.as_str() } else { "" };
         let m = u8::from((k + 1) * 4096 < enc.len());
-        let c = std::str::from_utf8(c).expect("base64 は ASCII");
+        let c = std::str::from_utf8(c).expect("base64 is ASCII");
         s += &apc(&format!("{h}q=1,m={m};{c}"));
     }
     s
 }
 
-/// カーソルを行・列へ移してから配置する。C=1 でカーソルを動かさない。
+/// Moves the cursor to the row and column, then places the image. C=1 keeps the cursor where it is.
 pub fn place(p: &Place) -> String {
     let body = format!(
         "a=p,i={},p=1,x={},y={},w={},h={},X={},Y={},C=1,q=1",
@@ -53,22 +53,22 @@ pub fn place(p: &Place) -> String {
     format!("\x1b[{};{}H{}", p.row + 1, p.col + 1, apc(&body))
 }
 
-/// 配置だけ消す（画像のデータは残る）
+/// Deletes only the placement (the image data stays)
 pub fn unplace(page: usize) -> String {
     apc(&format!("a=d,d=i,i={},p=1,q=2", id(page)))
 }
 
-/// 画面上の配置をすべて消す（画像のデータは残る）
+/// Deletes every placement on the screen (the image data stays)
 pub fn unplace_all() -> String {
     apc("a=d,d=a,q=2")
 }
 
-/// 画像のデータごと消す
+/// Deletes the image together with its data
 pub fn delete(page: usize) -> String {
     apc(&format!("a=d,d=I,i={},q=2", id(page)))
 }
 
-/// 端末の応答（ESC _ と ESC \ の間）`Gi=ID[,p=..];メッセージ` を (ページ, メッセージ) にする
+/// Turns a terminal reply (between ESC _ and ESC \) `Gi=ID[,p=..];message` into (page, message)
 pub fn reply(body: &str) -> Option<(usize, &str)> {
     let (keys, msg) = body.strip_prefix('G')?.split_once(';')?;
     let id: u32 = keys
@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn transmit_direct_splits_into_chunks() {
-        // 4000 バイト → base64 で 5336 文字 → 4096 + 1240 の 2 つ
+        // 4000 bytes -> 5336 base64 characters -> two chunks, 4096 + 1240
         let s = transmit_direct(0, &[0u8; 4000]);
         assert_eq!(s.matches("\x1b_G").count(), 2);
         assert!(s.starts_with("\x1b_Ga=t,f=100,t=d,i=1,q=1,m=1;AAAA"));

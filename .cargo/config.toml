@@ -1,6 +1,6 @@
 [env]
-# mupdf-sys は MuPDF を `make` でビルドする。GNU make 4.x（Homebrew や nix の make）が PATH の先頭にあると、
-# MuPDF の Makefile は `ar cr libmupdf.a @libmupdf.a.in`（応答ファイル）を使う。macOS の ar は
-# 応答ファイルを解釈できず、ビルドが失敗する（実測で確認した）。
-# 応答ファイルを使わない指定を make に渡す。Linux（GNU ar）でも害はない。
+# mupdf-sys builds MuPDF with `make`. When GNU make 4.x (from Homebrew or nix) comes first in PATH,
+# MuPDF's Makefile uses `ar cr libmupdf.a @libmupdf.a.in` (a response file). The macOS ar cannot
+# read response files, so the build fails (measured).
+# Tell make not to use a response file. This is harmless on Linux (GNU ar) too.
 MAKEFLAGS = "USE_ARGUMENT_FILE=no"

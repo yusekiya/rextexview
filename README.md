@@ -15,8 +15,6 @@ vim-style keys, and links the PDF to your editor with SyncTeX.
 
 Outside Rex (for example in Ghostty), rextexview works as a plain viewer without the Rex integration.
 
-> **Note:** The status line and messages are currently in Japanese.
-
 ## Requirements
 
 To run:
