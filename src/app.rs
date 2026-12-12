@@ -52,6 +52,8 @@ pub enum Action {
     Prompt(bool),
     /// n 個先（負なら前）の一致へ
     Next(i64),
+    /// 検索の強調を隠す（Esc。`n` / `N` でまた出す）
+    Unmark,
     Quit,
 }
 
@@ -108,7 +110,8 @@ impl Keys {
             '\t' => Action::Forward(n as usize), // Ctrl-i
             '\x0c' => Action::Redraw,            // Ctrl-l
             'q' | '\x03' => Action::Quit,        // Ctrl-c
-            _ => return None,                    // Esc など。待ちを捨てる
+            '\x1b' if count.is_none() => Action::Unmark,
+            _ => return None, // 入力途中の Esc など。待ちを捨てる
         })
     }
 
@@ -176,6 +179,8 @@ struct Search {
     back: bool,
     hits: Vec<Hit>,
     cur: Option<usize>,
+    /// Esc で強調を隠している（次の n / N でまた出す）
+    hidden: bool,
 }
 
 /// 端末に送った画像。epoch がいまのものと違うか、描いた強調 marks がいま描くべきもの（App::marks）と違えば古い。
@@ -386,6 +391,10 @@ impl App {
                         self.prompt = Some((back, String::new()));
                         self.status_dirty = true;
                     }
+                    // 隠す強調がなければ、入力途中のキーを捨てた Esc と同じくステータスだけ
+                    Some(Action::Unmark) if self.search.hidden || self.search.hits.is_empty() => {
+                        self.status_dirty = true
+                    }
                     Some(a) => {
                         self.act(a);
                         self.dirty = true;
@@ -457,6 +466,7 @@ impl App {
                 self.clear();
             }
             Action::Next(n) => self.next(n),
+            Action::Unmark => self.search.hidden = true,
             Action::Prompt(_) | Action::Quit => {}
         }
     }
@@ -498,7 +508,7 @@ impl App {
             hits: self.doc.search(&q),
             query: q,
             back,
-            cur: None,
+            ..Search::default()
         };
         self.next(1);
     }
@@ -520,6 +530,7 @@ impl App {
         };
         let (page, r) = (s.hits[i].page, s.hits[i].rects[0]);
         self.search.cur = Some(i);
+        self.search.hidden = false;
         let (scroll, pan) = self.layout.reveal(self.scroll, self.pan, page, &r);
         if scroll != self.scroll {
             self.jump(scroll);
@@ -541,6 +552,7 @@ impl App {
         let i0 = s.hits.partition_point(|h| h.page < p);
         let i1 = s.hits.partition_point(|h| h.page <= p);
         (i0..i1)
+            .filter(|_| !s.hidden) // Esc で隠しているときは描かない
             .flat_map(|i| s.hits[i].rects.iter().map(move |&r| (r, s.cur == Some(i))))
             .collect()
     }
@@ -771,7 +783,7 @@ impl App {
         };
         let dark = if self.dark { "  反転" } else { "" };
         let s = &self.search;
-        let found = if s.hits.is_empty() {
+        let found = if s.hits.is_empty() || s.hidden {
             String::new()
         } else {
             let i = s.cur.map_or("-".to_string(), |i| (i + 1).to_string());
@@ -893,6 +905,9 @@ mod tests {
         // 0 だけでは数値プレフィックスにならない。Esc で数値を捨てる
         assert_eq!(feed("0j"), vec![Action::Lines(1)]);
         assert_eq!(feed("5\x1bj"), vec![Action::Lines(1)]);
+        assert_eq!(feed("g\x1bj"), vec![Action::Lines(1)]);
+        // 入力途中でなければ、Esc は検索の強調を隠す
+        assert_eq!(feed("\x1bj"), vec![Action::Unmark, Action::Lines(1)]);
     }
 
     #[test]
