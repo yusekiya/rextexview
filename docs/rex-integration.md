@@ -31,17 +31,11 @@ reported command. The viewer reports:
 <absolute path of rextexview> open <absolute path of the PDF> [--synctex-dir <dir>] --page <N>
 ```
 
-Example rule for a binary installed with `cargo install`:
-
-```lua
-rex.set("resume.trust.rextexview", {
-  command = { os.getenv("HOME") .. "/.cargo/bin/rextexview", "open", rex.match.under("~"), "--page", rex.match.id },
-})
-```
+The rule to add, and how to check it, are in the [README](../README.md#rex-setup). Notes on writing it:
 
 - **Use the absolute path of the binary.** Rex 1.0.1 does not match a rule that names only
   `rextexview` against an absolute-path report. `~` is not expanded in that position, so build the path
-  from `HOME` as above.
+  from `HOME` as the README rule does.
 - **Find the exact path** by opening a viewer and running
   `rex block call -b tex:<pdf file name> program_resume_records`; copy the first element of `command`.
 - **PDF location.** `rex.match.under("~")` accepts PDFs under your home directory only. Add rules for
@@ -50,13 +44,6 @@ rex.set("resume.trust.rextexview", {
   argument.
 - **Development and installed builds.** Use two rules with different names, for example
   `resume.trust.rextexview` and `resume.trust.rextexview-dev`.
-
-Check the rule:
-
-1. `rex config check` lists `rextexview (init.lua:…)` under resume rules, without warnings.
-2. `rex config reload` loads it into the running server.
-3. `rex block call -b tex:<pdf file name> program_resume_records` shows `"trusted":true`. If it shows
-   `"untrusted_reason":"no_rule"`, the binary path or the PDF location does not match.
 
 ## Remote hosts
 

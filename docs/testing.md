@@ -91,7 +91,7 @@ Checklist:
 | Forward search | `\lv` in Neovim with VimTeX | A red dot appears on the line; focus stays in the editor |
 | Inverse search | Double-click a word; `gs` | Neovim jumps to the source line; a single click does nothing |
 | Selection | Drag over several lines (also across columns in `revtex.pdf`), then `y`, paste in the editor | The selected text is pasted |
-| Rex | Check the block label and the tab status; restart Rex | The viewer comes back on the same page (needs the trust rule in [rex-integration.md](rex-integration.md)) |
+| Rex | Check the block label and the tab status; restart Rex | The viewer comes back on the same page (needs the trust rule in the [README](../README.md#rex-setup)) |
 | Remote | Repeat the above on a Linux Rex server | Same results as locally |
 
 For a specific change, write the step-by-step procedure and what success looks like in its issue or

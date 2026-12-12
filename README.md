@@ -83,8 +83,30 @@ Inverse search runs `nvim --headless -c "VimtexInverseSearch …"`, so VimTeX mu
 not lazily. To use another editor, change `inverse.command` (see
 [configuration](docs/configuration.md#inverse)).
 
-To restore the viewer after a Rex restart, add a trust rule to Rex's `init.lua`; see
-[Rex integration](docs/rex-integration.md#restoring-the-viewer-after-a-rex-restart).
+### Rex setup
+
+Everything works without changes to Rex's configuration, except restoring the viewer after a Rex
+restart. For that, add a trust rule to `~/.config/rex/init.lua`. For a binary installed with
+`cargo install`:
+
+```lua
+rex.set("resume.trust.rextexview", {
+  command = { os.getenv("HOME") .. "/.cargo/bin/rextexview", "open", rex.match.under("~"), "--page", rex.match.id },
+})
+```
+
+The first element must be the absolute path of the `rextexview` you run; change it if you use another
+build (for example `target/release/rextexview` in a clone). The rule accepts PDFs under your home
+directory only. Then:
+
+1. `rex config check` lists `rextexview (init.lua:…)` under resume rules, without warnings.
+2. `rex config reload` loads it into the running server.
+3. With a viewer open, `rex block call -b tex:<pdf file name> program_resume_records` shows
+   `"trusted":true`. If it shows `"untrusted_reason":"no_rule"`, the binary path or the PDF location
+   does not match.
+
+Why the rule looks like this, and rules for other cases (`--synctex-dir`, PDFs outside your home
+directory, a remote host): [Rex integration](docs/rex-integration.md#restoring-the-viewer-after-a-rex-restart).
 
 ### Keys
 
