@@ -69,15 +69,24 @@ pub fn fnv1a(b: &[u8]) -> u64 {
     })
 }
 
-/// ソケットと、t=f で渡す PNG の置き場所 `${TMPDIR:-/tmp}/rextexview-<uid>`
+/// ソケットと、t=f で渡す PNG の置き場所 `${TMPDIR:-/tmp}/rextexview-<uid>`。使うのは check を通す dir と private_dir だけ
 fn base() -> PathBuf {
     std::env::temp_dir().join(format!("rextexview-{}", getuid()))
 }
 
-/// 置き場所がほかのユーザーのものか、ほかのユーザーから使える（共有の /tmp で先に作られた場合など）なら Err
+/// 置き場所（check を通ったもの。まだなければ作らない）
+fn dir() -> anyhow::Result<PathBuf> {
+    let d = base();
+    check(&d)?;
+    Ok(d)
+}
+
+/// 置き場所が自分だけのディレクトリでなければ Err。ほかのユーザーのもの、ほかのユーザーから使えるもの（共有の /tmp で先に作られた場合など）、
+/// シンボリックリンク（辿らない。ほかのユーザーが先に作ったリンクで、置き場所を自分の別のディレクトリへ向けられないように）を拒む
 fn check(dir: &Path) -> anyhow::Result<()> {
-    if std::fs::metadata(dir).is_ok_and(|m| m.uid() != getuid() || m.mode() & 0o077 != 0) {
-        bail!("{} がほかのユーザーから使えます", dir.display());
+    let bad = |m: std::fs::Metadata| !m.is_dir() || m.uid() != getuid() || m.mode() & 0o077 != 0;
+    if std::fs::symlink_metadata(dir).is_ok_and(bad) {
+        bail!("{} が自分だけのディレクトリではありません", dir.display());
     }
     Ok(())
 }
@@ -90,14 +99,13 @@ pub fn private_dir() -> anyhow::Result<PathBuf> {
         .recursive(true)
         .create(&d)
         .with_context(|| format!("{} を作れません", d.display()))?;
-    check(&d)?;
-    Ok(d)
+    dir()
 }
 
 /// 強制終了した（ブロックを閉じた、Rex を再起動した）ビューワが残した画像の置き場所 `<pid>/` を消す。
-/// 消すのは、その pid のプロセスがもうない（`kill(pid, 0)` が ESRCH）ものだけ。private_dir で確かめてから呼ぶ
-pub fn sweep() {
-    for e in std::fs::read_dir(base()).into_iter().flatten().flatten() {
+/// 消すのは、その pid のプロセスがもうない（`kill(pid, 0)` が ESRCH）ものだけ。dir は private_dir が返したもの
+pub fn sweep(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let pid = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok());
         // ESRCH は macOS と Linux で 3。0 以下の pid はプロセスグループや全プロセスを指すので見ない
         let gone = pid.is_some_and(|p| p > 0 && kill(p, 0) != 0);
@@ -174,7 +182,7 @@ fn answer<T>(
 /// PDF を開いているビューワが動いているか（ソケットにつながるか）。つながらなければ 50 ms おきに tries 回まで試す
 /// （起動中のビューワがソケットを作るのを待つとき）。PDF がなければ Err
 pub fn running(pdf: &Path, tries: u32) -> anyhow::Result<bool> {
-    let path = base().join(socket_name(pdf)?);
+    let path = dir()?.join(socket_name(pdf)?);
     for i in 0..tries {
         std::thread::sleep(Duration::from_millis(50) * i.min(1)); // 2 回目からは待つ
         if UnixStream::connect(&path).is_ok() {
@@ -186,8 +194,7 @@ pub fn running(pdf: &Path, tries: u32) -> anyhow::Result<bool> {
 
 /// PDF を開いているビューワに要求を 1 つ送り、結果を返す。ビューワが動いていないか、失敗が返れば Err
 pub fn request(pdf: &Path, call: &Call) -> anyhow::Result<Value> {
-    let path = base().join(socket_name(pdf)?);
-    check(&base())?;
+    let path = dir()?.join(socket_name(pdf)?);
     let s = UnixStream::connect(&path).with_context(|| {
         format!(
             "{} を開いているビューワがありません（rextexview open で開いてください）",

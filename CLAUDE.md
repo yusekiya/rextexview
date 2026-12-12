@@ -57,13 +57,23 @@ PLAN.md と食い違う判断が必要になったら、実装する前に理由
 ## コマンド
 
 ```sh
-cargo build
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo build --locked
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --check
 ```
 
 `git commit` の前に上の 4 つがすべて通ること。
+
+## 依存のロック
+
+上流のクレートが汚染されても紛れ込まないよう、依存は `Cargo.lock`（バージョンと SHA-256 のチェックサム）で固定する。
+
+- `cargo` でビルド・テスト・実行・インストールするときは、必ず `--locked` を付ける（`cargo run --locked`、`cargo install --locked` も）。
+  Cargo には `--locked` を既定にする設定がないので、コマンドに明示する。特に `cargo install` は、付けないと `Cargo.lock` を無視して最新のバージョンを解決し直す。
+- `cargo update`、`Cargo.toml` の依存のバージョンや feature の変更、`Cargo.lock` が変わる操作は、指示があるときだけ行う。
+  行ったら、変わったクレートとバージョンを示し、`NOTES.md` の「依存のロックとセキュリティチェック」の確認手順を通してからコミットする。
+- 公開されてから日の浅いバージョン（目安 14 日未満）は、セキュリティ修正でない限り取り込まない（汚染されたバージョンは数日のうちに見つかり、取り下げられることが多いため）。
 
 ## テスト
 

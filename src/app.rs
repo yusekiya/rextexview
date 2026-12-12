@@ -316,9 +316,9 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
     // ソケットを作れなくても（同じ PDF のビューワが動いているなど）、ビューワとしては動く
     let server = ipc::serve(path, tx.clone(), Msg::Call);
     // forward が続いて rex split が 2 回走ったときは、先に起動したビューワに順方向を頼んで終わる（このブロックは閉じる）。
-    // 先のビューワがロックを取ってからソケットを作るまでを、1 秒まで待つ
+    // 先のビューワがロックを取ってからソケットを作るまでを、1 秒まで待つ。確かめられなければ（置き場所が check を通らないなど）動いていないとみなす
     if let (Err(_), Some(tex), Some(line)) = (&server, o.forward_tex.clone(), o.forward_line)
-        && ipc::running(path, 20)?
+        && ipc::running(path, 20).unwrap_or(false)
     {
         let origin_block = o.origin_block;
         let call = ipc::Call::ForwardSearch {
@@ -415,8 +415,9 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
 /// t=f で渡す PNG の置き場所 `rextexview-<uid>/<pid>`。ほかのユーザーから読めないように 0700 で作る
 fn image_dir() -> anyhow::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    let d = ipc::private_dir()?.join(std::process::id().to_string());
-    ipc::sweep();
+    let base = ipc::private_dir()?;
+    ipc::sweep(&base);
+    let d = base.join(std::process::id().to_string());
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
