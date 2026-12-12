@@ -3,12 +3,8 @@
 ## Language
 
 All documentation is written in English. This covers `README.md`, every file in `docs/`, new
-documents, and new sections added to existing documents. Commit messages and pull requests are in
-English too (see [git_conventions.md](git_conventions.md#2-commit-messages)).
-
-`docs/PLAN.md` (the original implementation plan) and `NOTES.md` (the development log) were written in
-Japanese before this policy. They are kept as records and are not translated; new entries in `NOTES.md`
-are written in English.
+documents, and new sections added to existing documents. Commit messages, issues and pull requests
+are in English too (see [git_conventions.md](git_conventions.md#2-commit-messages)).
 
 ## What goes where
 
@@ -17,7 +13,8 @@ are written in English.
 | `README.md` | What rextexview is, how to install it, and basic usage |
 | `docs/` | Design decisions and their reasons, user-facing reference, and project conventions |
 | Source code and doc comments | How things work: algorithms, exact values, message formats, edge cases |
-| `NOTES.md` | Dated log of measurements, decisions, and differences from the plan |
+| Commit messages | Why each change was made |
+| Issues and pull requests | Progress of each change: plans, check procedures and their results |
 
 ## Avoid duplicating the code
 

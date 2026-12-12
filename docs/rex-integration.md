@@ -80,4 +80,12 @@ remote side, images still work (sent as base64), but labels, auto start and focu
 
 Rex has an option for block plugins, but their protocol is not public. The socket API already uses the
 shape of a Rex block method (`{"method", "args"}`), so a thin adapter can expose the same methods once
-the protocol is published and turns out to support drawing images.
+the protocol is published and turns out to support drawing images. If plugins cannot draw outside a
+terminal, the viewer stays a terminal-block TUI.
+
+Such a plugin needs a creator ID, which is not decided yet. Rex's built-in blocks use reverse domain
+names (`com.superlogical.terminal`), the same convention as D-Bus, Flatpak and macOS bundle IDs: a
+domain you control, reversed, followed by the project name in lower case with underscores instead of
+hyphens. Without an own domain, Flathub's rule for GitHub projects gives
+`io.github.<github user>.rextexview` (not `com.github.…`, because the project does not control
+github.com).

@@ -92,7 +92,8 @@ Co-Authored-By: <model name> <noreply@anthropic.com>
 
 - The four checks in [testing.md](testing.md#run-all-checks) must pass.
 - Do not commit generated files (`target/`, PDFs and SyncTeX files under `tests/fixtures/`).
-- Record measured facts and decisions that the code cannot show in `NOTES.md`.
+- Record measured facts and design decisions that the code cannot show in the relevant document in
+  `docs/`, and how the change was checked in its issue or pull request.
 
 ## 3. Pull requests
 

@@ -34,6 +34,22 @@ message formats live in the source; each section names the module to read.
 - **Small code base.** The target is at most 2,300 lines of Rust code, not counting tests, blank lines
   and comments. The counting command is in [testing.md](testing.md#size-budget).
 
+## Why a TUI in a terminal block
+
+A Rex block can only show a terminal today, and the protocol for third-party block plugins is not
+public. The alternatives were weighed against that:
+
+- **A native window over the block** (the approach of [rexweb](https://github.com/acoyfellow/rexweb)).
+  PDFKit would render well, but this works only in the Mac app, not on iOS, needs the PDF copied from a
+  remote host, and means maintaining a Swift app as well.
+- **Rex plugin frameworks** ([LazyRex](https://github.com/lazy-rex/LazyRex),
+  [Amber](https://github.com/rawnly/rex-package-manager)). They do not draw images and would not reduce
+  the rendering, key handling or SyncTeX work.
+
+Rex supports the Kitty graphics protocol (not Sixel or iTerm2 images), and relays image files from
+remote hosts to the app. Drawing with Kitty graphics inside the terminal block therefore works the same
+on macOS, iOS and remote hosts, and also outside Rex.
+
 ## Overview
 
 The same layout applies on a local Mac and on a remote Linux Rex server.

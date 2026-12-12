@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""依存のロックの確認（NOTES.md「依存のロックとセキュリティチェック」）。
+"""依存のロックの確認（docs/testing.md「Dependency verification」）。
 
 使い方: cargo fetch --locked && python3 -I scripts/check-deps.py
 

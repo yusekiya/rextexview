@@ -94,7 +94,8 @@ Checklist:
 | Rex | Check the block label and the tab status; restart Rex | The viewer comes back on the same page (needs the trust rule in [rex-integration.md](rex-integration.md)) |
 | Remote | Repeat the above on a Linux Rex server | Same results as locally |
 
-Detailed step-by-step procedures from development are recorded per phase in `NOTES.md` (in Japanese).
+For a specific change, write the step-by-step procedure and what success looks like in its issue or
+pull request.
 
 ## Dependency verification
 

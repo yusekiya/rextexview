@@ -1,29 +1,29 @@
 # rextexview
 
-Superlogical Rex のターミナルブロックで動く、LaTeX 執筆用の PDF ビューワ（Rust 製 TUI）。
-vim 風のキー操作、SyncTeX の順方向・逆方向検索、Rex との連携（ラベル、OSC 7501 / 7577、`rex` CLI）を持つ。
+A LaTeX PDF viewer (a Rust TUI) that runs in a terminal block of Superlogical Rex. It has vim-style keys,
+SyncTeX forward and inverse search, and Rex integration (labels, OSC 7501 / 7577, the `rex` CLI).
 
-設計・仕様・実装フェーズは `docs/PLAN.md` にある。作業前に必ず読み、記述と食い違う実装をしないこと。
-PLAN.md と食い違う判断が必要になったら、実装する前に理由を添えて相談すること。
+Read `README.md` and the documents in `docs/` (listed in `docs/documentation.md`) before working.
+If a change needs to depart from `docs/architecture.md`, consult with the reasons before implementing it.
 
-## 作業の進め方
+## Workflow
 
-- 1 回の依頼で進めるのは 1 フェーズだけ。次のフェーズには、指示があるまで手を付けない。
-- 実装を終えたら、次の順で進める。
-  1. `/simplify` を実行して、整理を反映する。
-  2. `/code-review high` を実行して、見つかったバグを直す。
-  3. 「Checks」の 4 つを通してからコミットする。
-  4. 完了報告を書き、画面表示の確認を人間に頼む。確認で見つかった直しは別のコミットにする。
-- 各フェーズの最後に、PLAN.md に書かれた完了条件を満たしたかを、確認手順と一緒に報告する。
-- 画面表示の成否（画像が出るか、位置が合うか、クリック位置が正しいか）は、あなたには見えない。
-  確認用の手順と「何が見えたら成功か」を書き、判定は人間に任せる。見えていないものを成功と報告しないこと。
-- 実測で分かった事実、決めたこと、PLAN.md と違った点は `NOTES.md` に追記する。
-- PLAN.md 自体の書き換えは提案にとどめ、承認を得てから行う。
+- Work from a GitHub issue, one issue per request. Do not start another issue until asked.
+  Branches, commits and pull requests follow `docs/git_conventions.md`.
+- After implementing:
+  1. Run `/simplify` and apply the cleanups.
+  2. Run `/code-review high` and fix the bugs it finds.
+  3. Pass the four checks (see "Checks"), then commit.
+  4. Report what was done and ask the human to check the screen. Fixes found in that check go in a separate commit.
+- You cannot see the screen (whether images appear, whether positions and click points are right).
+  Write the check steps and what success looks like, and let the human judge. Never report something you have not seen as a success.
+- Put measured facts and design decisions, with their reasons, in the relevant document in `docs/`;
+  put the check procedures and results of a change in its issue or pull request.
+- Changes to the design principles in `docs/architecture.md` are proposals until the human approves them.
 
 ## Documentation
 
-- Write all documentation in English: `README.md`, everything in `docs/`, new documents, new sections, and new entries in `NOTES.md`.
-  Existing Japanese text (`docs/PLAN.md`, earlier `NOTES.md` entries, the Japanese sections of this file) stays as it is unless translation is requested.
+- Write all documentation in English: `README.md`, everything in `docs/`, issues, pull requests and commit messages.
 - Follow `docs/documentation.md` for what goes where. Explain why in the docs and leave how to the code; do not copy constants,
   argument lists or algorithms from the code into the docs. User-facing references (keys, CLI usage, `config.toml`) are updated in the same commit as the code.
 - Branches, commit messages and pull requests follow `docs/git_conventions.md`.
@@ -39,7 +39,7 @@ In addition:
 ## Checks
 
 Run the four checks in `docs/testing.md#run-all-checks`; all must pass before every `git commit`.
-Unit test scope, fixtures and manual checks are also in `docs/testing.md`. Write the step-by-step manual procedures for a phase in `NOTES.md`.
+Unit test scope, fixtures and manual checks are also in `docs/testing.md`. Write the step-by-step manual procedures for a change in its issue or pull request.
 
 ## Dependencies
 

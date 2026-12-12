@@ -27,7 +27,7 @@ unsafe extern "C" {
 /// メインループが要求の結果（失敗なら知らせる文）を送り返す口
 pub type Reply = Sender<Result<Value, String>>;
 
-/// ソケット API のメソッド（PLAN.md「ソケット API」）。送る側（forward / call）も同じ型で組み立てる
+/// ソケット API のメソッド（docs/architecture.md「Socket API」）。送る側（forward / call）も同じ型で組み立てる
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "args", rename_all = "snake_case")]
 pub enum Call {

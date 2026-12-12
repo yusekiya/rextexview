@@ -1,6 +1,6 @@
 //! 端末の入出力。raw モードと画素サイズの取得だけ crossterm に任せ、入力（キー、SGR マウス、フォーカスの出入り、
 //! Kitty graphics の応答）は stdin のバイト列を自前で解釈する。crossterm 0.29 の SGR マウスのパーサは、
-//! Rex が送る 0 始まりの画素座標で異常終了するため（NOTES.md の検証 4）。
+//! Rex が送る 0 始まりの画素座標で異常終了するため。
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -54,7 +54,7 @@ impl Size {
     }
 }
 
-/// 画面の文字と画像の配置を消す。`ESC[2J` は libghostty で画像のデータまで消すので使わない（NOTES.md の c0_kitty_probe）
+/// 画面の文字と画像の配置を消す。`ESC[2J` は libghostty で画像のデータまで消すので使わない
 pub const CLEAR: &str = "\x1b[H\x1b[J";
 
 /// クリップボードにコピーする OSC 52。Rex 固有ではない（Ghostty なども受け付ける）
