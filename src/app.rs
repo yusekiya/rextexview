@@ -378,8 +378,12 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
         rex,
         origin: o.origin_block,
     };
+    // 終わるのを待つ（すぐ q を押されても、終了時の shell への付け替えより後に着かないように。約 20 ms）
     if let Some(r) = &app.rex {
-        spawn(vec![rex::rename(&r.block, path)], tx.clone());
+        let (what, mut c) = r.label_pdf(path);
+        if let Err(e) = wait(what, &mut c) {
+            app.msg = Err(e);
+        }
     }
     // forward が rex split で起動したときは、起動した直後に順方向をする
     if let (Some(tex), Some(line)) = (&o.forward_tex, o.forward_line)
@@ -396,6 +400,12 @@ pub fn run(cfg: Config, o: OpenArgs) -> anyhow::Result<()> {
     let bye: String = imgs.chain(app.rex.as_ref().map(Rex::bye)).collect();
     term::write(&bye);
     drop(guard);
+    // ブロックのラベルを tex:<PDF> から shell に戻す。待たない（rex が応えなくても、すぐシェルに戻る）
+    if let Some(r) = &app.rex {
+        let (_, mut c) = r.label_shell();
+        let quiet = || Stdio::null();
+        let _ = c.stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn();
+    }
     if let Some(d) = &app.dir {
         let _ = std::fs::remove_dir_all(d);
     }

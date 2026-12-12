@@ -31,10 +31,10 @@ fn label(pdf: &Path) -> String {
     format!("tex:{}", name.to_string_lossy())
 }
 
-/// `rex block rename`: ブロックにラベルを付ける
-pub fn rename(block: &str, pdf: &Path) -> Job {
+/// `rex block rename`: ブロックのラベルを付け替える
+fn rename(block: &str, label: &str) -> Job {
     let mut c = Command::new("rex");
-    c.args(["block", "rename", block, &label(pdf)]);
+    c.args(["block", "rename", block, label]);
     ("rex block rename ", c)
 }
 
@@ -111,6 +111,16 @@ impl Rex {
         Some(s)
     }
 
+    /// 自分のブロックにラベル `tex:<PDF のファイル名>` を付ける（起動したとき）
+    pub fn label_pdf(&self, pdf: &Path) -> Job {
+        rename(&self.block, &label(pdf))
+    }
+
+    /// `q` で終えたあと、ブロックはシェルに戻るので、ラベルを Rex が新しいシェルのブロックに付ける `shell` にする
+    pub fn label_shell(&self) -> Job {
+        rename(&self.block, "shell")
+    }
+
     /// `q` で終わるときに、状態と再起動のコマンドの記録を消す
     pub fn bye(&self) -> String {
         let r = self.cmd.as_ref();
@@ -180,6 +190,11 @@ mod tests {
         let args: Vec<Vec<u8>> = args.split(',').map(|a| B64.decode(a).unwrap()).collect();
         assert_eq!(args, argv.map(String::into_bytes));
         assert!(rest.starts_with("L2Q=:mac=")); // "/d"
+    }
+
+    #[test]
+    fn label_is_the_pdf_file_name() {
+        assert_eq!(label(Path::new("/d/論文 1.pdf")), "tex:論文 1.pdf");
     }
 
     #[test]
