@@ -1,0 +1,345 @@
+//! 連続レイアウト: 全ページを縦に並べた 1 本の帯と、ビューポート・ページの座標の相互変換。純粋関数だけを置く。
+//! 座標は画素（px）。帯の y はいちばん上のページの上端を 0 とする。
+
+/// ページの間の余白（px）
+pub const GAP: u32 = 8;
+
+/// ズーム。`Width(f)` は幅合わせの f 倍、`Page` はページ全体合わせ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Zoom {
+    Width(f32),
+    Page,
+}
+
+/// 帯の上の 1 ページ。y は上端。w と h はラスタライズする大きさで、MuPDF の pixmap と同じ丸めにする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageBox {
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// ページ番号（0 始まり）とページ内の y（pt）。拡大やリロードの前後で同じ場所を指すのに使う。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Anchor {
+    pub page: usize,
+    pub y_pt: f32,
+}
+
+/// 1 枚の配置。行・列（0 始まり）にカーソルを置き、画素オフセット (ox, oy) でずらし、
+/// 画像の (sx, sy) から sw × sh を切り出して表示する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub page: usize,
+    pub row: u32,
+    pub col: u32,
+    pub ox: u32,
+    pub oy: u32,
+    pub sx: u32,
+    pub sy: u32,
+    pub sw: u32,
+    pub sh: u32,
+}
+
+pub struct Layout {
+    pub pages: Vec<PageBox>,
+    /// 倍率（px / pt）
+    pub scale: f32,
+    /// 幅合わせを 1 としたときの、ページ全体合わせの倍率と、拡大の上限（ページ幅が max_width になる倍率）
+    pub fit_page: f32,
+    pub max_zoom: f32,
+    pub view_w: u32,
+    pub view_h: u32,
+    /// いちばん広いページの幅と、帯の高さ
+    pub content_w: u32,
+    pub total_h: u32,
+}
+
+impl Layout {
+    /// `sizes` は各ページの大きさ（pt）。どのページにも同じ倍率を使い、いちばん大きいページで合わせる。
+    /// 幅合わせの基準は min(view_w, max_width)。ビューが max_width より広ければ、ページは中央に置く（配置で拡大はしない）。
+    pub fn new(
+        sizes: &[(f32, f32)],
+        view_w: u32,
+        view_h: u32,
+        zoom: Zoom,
+        max_width: u32,
+    ) -> Layout {
+        let (mw, mh) = sizes
+            .iter()
+            .fold((1.0f32, 1.0f32), |(a, b), &(w, h)| (a.max(w), b.max(h)));
+        let fit_w = view_w.clamp(1, max_width) as f32;
+        let fit_page = (view_h.max(1) as f32 / mh / (fit_w / mw)).min(1.0);
+        let max_zoom = max_width as f32 / fit_w;
+        let f = match zoom {
+            Zoom::Width(f) => f.min(max_zoom),
+            Zoom::Page => fit_page,
+        };
+        let scale = fit_w / mw * f;
+        // MuPDF は pixmap の大きさを ceil(x * scale - 0.001) にする（fz_round_rect）
+        let px = |v: f32| ((v * scale - 0.001).ceil() as u32).max(1);
+        let mut y = 0;
+        let mut pages = Vec::with_capacity(sizes.len());
+        for &(w, h) in sizes {
+            pages.push(PageBox {
+                y,
+                w: px(w),
+                h: px(h),
+            });
+            y += px(h) + GAP;
+        }
+        Layout {
+            content_w: pages.iter().map(|p| p.w).max().unwrap_or(1),
+            total_h: y.saturating_sub(GAP),
+            pages,
+            scale,
+            fit_page,
+            max_zoom,
+            view_w,
+            view_h,
+        }
+    }
+
+    pub fn max_scroll(&self) -> u32 {
+        self.total_h.saturating_sub(self.view_h)
+    }
+
+    /// 横移動（ビューの中央からのずれ）の範囲 ±max_pan。帯がビューより狭ければ 0
+    pub fn max_pan(&self) -> i64 {
+        i64::from(self.content_w.saturating_sub(self.view_w) / 2)
+    }
+
+    /// 帯の y を含むページ。ページの間の余白なら上のページ。
+    pub fn page_at(&self, y: u32) -> usize {
+        self.pages.partition_point(|p| p.y <= y).saturating_sub(1)
+    }
+
+    pub fn anchor(&self, scroll: u32) -> Anchor {
+        let page = self.page_at(scroll);
+        Anchor {
+            page,
+            y_pt: scroll.saturating_sub(self.pages[page].y) as f32 / self.scale,
+        }
+    }
+
+    /// anchor がビューの上端に来るスクロール量
+    pub fn scroll_to(&self, a: Anchor) -> u32 {
+        let p = self.pages[a.page.min(self.pages.len() - 1)];
+        let y = p.y as f32 + a.y_pt * self.scale;
+        (y.round().max(0.0) as u32).min(self.max_scroll())
+    }
+
+    /// scroll より下にある最初のページの上端
+    pub fn next_top(&self, scroll: u32) -> Option<u32> {
+        self.pages.iter().map(|p| p.y).find(|&y| y > scroll)
+    }
+
+    /// scroll より上にある最後のページの上端
+    pub fn prev_top(&self, scroll: u32) -> Option<u32> {
+        self.pages.iter().rev().map(|p| p.y).find(|&y| y < scroll)
+    }
+
+    /// ビューに見える部分の配置。ページはビューの中央に置き、pan だけ左へずらす（ビューより広いページは両端が切れる）。
+    /// `cell` はセルの画素サイズ (幅, 高さ)。
+    pub fn visible(&self, scroll: u32, pan: i64, cell: (u32, u32)) -> Vec<Place> {
+        let (vw, vh) = (i64::from(self.view_w), i64::from(self.view_h));
+        let mut v = Vec::new();
+        for (i, p) in self.pages.iter().enumerate() {
+            let top = i64::from(p.y) - i64::from(scroll);
+            let bot = top + i64::from(p.h);
+            if bot <= 0 || top >= vh {
+                continue;
+            }
+            let left = (vw - i64::from(p.w)) / 2 - pan;
+            let (sx, dx) = (0.max(-left), left.max(0));
+            let sw = (i64::from(p.w) - sx).min(vw - dx);
+            if sw <= 0 {
+                continue;
+            }
+            let dy = top.max(0);
+            v.push(Place {
+                page: i,
+                row: (dy as u32) / cell.1,
+                oy: (dy as u32) % cell.1,
+                col: (dx as u32) / cell.0,
+                ox: (dx as u32) % cell.0,
+                sx: sx as u32,
+                sy: (dy - top) as u32,
+                sw: sw as u32,
+                sh: (bot.min(vh) - dy) as u32,
+            });
+        }
+        v
+    }
+
+    /// 端末に置いておくページ。見えているページと、その前後を近い順に（同じ距離なら後ろを先に）、
+    /// RGBA に展開した大きさの合計が budget（バイト）を超えない範囲で、片側 ahead 枚まで。
+    /// 見えているページは上限を超えても入れる。
+    pub fn keep(&self, shown: &[usize], budget: u64, ahead: usize) -> Vec<usize> {
+        let bytes = |i: usize| u64::from(self.pages[i].w) * u64::from(self.pages[i].h) * 4;
+        let mut keep = shown.to_vec();
+        let (Some(&first), Some(&last)) = (shown.first(), shown.last()) else {
+            return keep;
+        };
+        let mut total: u64 = keep.iter().map(|&i| bytes(i)).sum();
+        for d in 1..=ahead {
+            for i in [Some(last + d), first.checked_sub(d)].into_iter().flatten() {
+                if i < self.pages.len() && total + bytes(i) <= budget {
+                    total += bytes(i);
+                    keep.push(i);
+                }
+            }
+        }
+        keep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A4: (f32, f32) = (595.28, 841.89);
+
+    #[test]
+    fn fit_width_stacks_pages_with_gap() {
+        let l = Layout::new(&[A4, A4, A4], 1000, 800, Zoom::Width(1.0), 2000);
+        assert_eq!(
+            l.pages[0],
+            PageBox {
+                y: 0,
+                w: 1000,
+                h: 1415
+            }
+        );
+        assert_eq!(l.pages[1].y, 1415 + GAP);
+        assert_eq!(l.total_h, 3 * 1415 + 2 * GAP);
+        assert_eq!(l.max_scroll(), l.total_h - 800);
+        assert_eq!(l.max_pan(), 0);
+    }
+
+    #[test]
+    fn page_size_matches_mupdf_rounding() {
+        let l = Layout::new(&[A4], 4560, 1280, Zoom::Width(1.0), 2000);
+        let s = 2000.0 / 595.28f32;
+        assert_eq!(l.pages[0].w, (595.28f32 * s - 0.001).ceil() as u32);
+        assert_eq!(l.pages[0].h, (841.89f32 * s - 0.001).ceil() as u32);
+    }
+
+    #[test]
+    fn wide_view_centers_page_at_max_width() {
+        let l = Layout::new(&[A4], 4560, 1280, Zoom::Width(1.0), 2000);
+        assert_eq!(l.pages[0].w, 2000);
+        assert_eq!(l.max_zoom, 1.0);
+        let v = l.visible(0, 0, (15, 32));
+        // 左端 (4560 - 2000) / 2 = 1280 px = 85 セル + 5 px
+        assert_eq!((v[0].col, v[0].ox, v[0].sx, v[0].sw), (85, 5, 0, 2000));
+        // 拡大しても max_width を超えない
+        let z = Layout::new(&[A4], 4560, 1280, Zoom::Width(1.5), 2000);
+        assert_eq!(z.pages[0].w, 2000);
+    }
+
+    #[test]
+    fn visible_cuts_source_rect_and_pixel_offsets() {
+        let l = Layout::new(&[A4, A4], 1000, 800, Zoom::Width(1.0), 2000);
+        let v = l.visible(1000, 0, (10, 16));
+        assert_eq!(v.len(), 2);
+        // 1 ページ目: 下の 415 px が上端から見える
+        assert_eq!(
+            v[0],
+            Place {
+                page: 0,
+                row: 0,
+                col: 0,
+                ox: 0,
+                oy: 0,
+                sx: 0,
+                sy: 1000,
+                sw: 1000,
+                sh: 415
+            }
+        );
+        // 2 ページ目: 帯の 1423 = ビューの 423 px（26 行 + 7 px）から、ビューの下端まで
+        assert_eq!(
+            v[1],
+            Place {
+                page: 1,
+                row: 26,
+                col: 0,
+                ox: 0,
+                oy: 7,
+                sx: 0,
+                sy: 0,
+                sw: 1000,
+                sh: 377
+            }
+        );
+        // 余白だけが見える位置では何も置かない
+        let gap = Layout::new(&[A4, A4], 1000, 4, Zoom::Width(1.0), 2000);
+        assert!(gap.visible(1416, 0, (10, 16)).is_empty());
+    }
+
+    #[test]
+    fn zoomed_wider_than_view_pans() {
+        let l = Layout::new(&[A4], 1000, 800, Zoom::Width(1.5), 2000);
+        assert_eq!(l.pages[0].w, 1500);
+        assert_eq!(l.max_pan(), 250);
+        // 中央: 両端が 250 px ずつ切れる
+        let v = l.visible(0, 0, (10, 16));
+        assert_eq!((v[0].col, v[0].ox, v[0].sx, v[0].sw), (0, 0, 250, 1000));
+        // 右端まで / 左端まで
+        assert_eq!(l.visible(0, 250, (10, 16))[0].sx, 500);
+        assert_eq!(l.visible(0, -250, (10, 16))[0].sx, 0);
+    }
+
+    #[test]
+    fn fit_page_fits_height() {
+        let l = Layout::new(&[A4, A4], 1000, 800, Zoom::Page, 2000);
+        assert!(l.pages[0].h <= 800 && l.pages[0].h >= 799);
+        assert!(l.fit_page < 1.0);
+        // 横長のビューでも幅合わせより大きくしない
+        let wide = Layout::new(&[A4], 200, 4000, Zoom::Page, 2000);
+        assert_eq!(wide.fit_page, 1.0);
+    }
+
+    #[test]
+    fn anchor_survives_zoom() {
+        let a = Layout::new(&[A4, A4, A4], 1000, 800, Zoom::Width(1.0), 2000);
+        let at = a.anchor(a.pages[1].y + 300);
+        assert_eq!(at.page, 1);
+        let b = Layout::new(&[A4, A4, A4], 1000, 800, Zoom::Width(0.5), 2000);
+        let s = b.scroll_to(at);
+        assert_eq!(s, b.pages[1].y + 150);
+        // ページ数が減ったら、最後のページの同じ位置へ。帯の外には出ない
+        let c = Layout::new(&[A4], 1000, 800, Zoom::Width(1.0), 2000);
+        assert_eq!(c.scroll_to(at), 300);
+        let d = Layout::new(&[A4], 1000, 1400, Zoom::Width(1.0), 2000);
+        assert_eq!(d.scroll_to(at), d.max_scroll());
+    }
+
+    #[test]
+    fn page_at_and_page_tops() {
+        let l = Layout::new(&[A4, A4, A4], 1000, 800, Zoom::Width(1.0), 2000);
+        let y1 = l.pages[1].y;
+        assert_eq!(l.page_at(0), 0);
+        assert_eq!(l.page_at(y1 - 1), 0); // 余白は上のページ
+        assert_eq!(l.page_at(y1), 1);
+        assert_eq!(l.next_top(0), Some(y1));
+        assert_eq!(l.next_top(y1), Some(l.pages[2].y));
+        assert_eq!(l.prev_top(y1 + 10), Some(y1));
+        assert_eq!(l.prev_top(y1), Some(0));
+        assert_eq!(l.prev_top(0), None);
+    }
+
+    #[test]
+    fn keep_fills_budget_nearest_first() {
+        let l = Layout::new(&[A4; 10], 1000, 800, Zoom::Width(1.0), 2000);
+        let page = 1000 * 1415 * 4u64; // 5.66 MB
+        // 見えている 4〜5 と、後ろ・前の順に片側 2 枚まで
+        assert_eq!(l.keep(&[4, 5], page * 10, 2), vec![4, 5, 6, 3, 7, 2]);
+        // 上限が 3 枚分なら 1 枚だけ先読み（後ろを先に）
+        assert_eq!(l.keep(&[4, 5], page * 3, 2), vec![4, 5, 6]);
+        // 見えているページは上限を超えても入れる。端では片側だけ
+        assert_eq!(l.keep(&[0], 0, 2), vec![0]);
+        assert_eq!(l.keep(&[9], page * 10, 2), vec![9, 8, 7]);
+    }
+}

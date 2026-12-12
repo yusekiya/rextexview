@@ -5,31 +5,16 @@ edition = "2024"
 publish = false
 description = "LaTeX PDF viewer for Rex terminal blocks (Kitty graphics, SyncTeX)"
 
-# Phase 0 の間だけの構成（Phase 1 で本体を書くときに通常の [dependencies] に戻す）:
-# - いまは examples だけが依存を使うので、mupdf 以外は [dev-dependencies] に置く
-#   （[dependencies] に置くと cargo が「本体で使われていない依存」と警告する）。
-# - mupdf はビルドが重く、システムパッケージも要るので任意 feature にする。
-#   mupdf を使わない examples（c1〜c6）は、mupdf のビルドが通らない環境でも動かせる。
-[features]
-mupdf = ["dep:mupdf"]
-
 [dependencies]
-mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"], optional = true }
-
-[dev-dependencies]
 anyhow = "1"
 base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
+mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+# serde_json は examples（c6）だけが使う。Phase 3 で ipc.rs が使い始めたら [dependencies] へ移す
+# （[dependencies] に置くと、本体で使っていない間は cargo が警告する）。
+[dev-dependencies]
 serde_json = "1"
-
-[[example]]
-name = "c7_synctex"
-required-features = ["mupdf"]
-
-[[example]]
-name = "c8_mupdf"
-required-features = ["mupdf"]
-
-[[example]]
-name = "c9_remote_scroll"
-required-features = ["mupdf"]
