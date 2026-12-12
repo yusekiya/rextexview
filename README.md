@@ -144,5 +144,20 @@ Optional, in `~/.config/rextexview/config.toml`. See [docs/configuration.md](doc
 
 ## License
 
-rextexview links MuPDF, which is licensed under the AGPL, so rextexview must be distributed under an
-AGPL-compatible license.
+The source code of rextexview is licensed under the [MIT License](LICENSE).
+
+**Binaries are covered by the AGPL.** A rextexview binary statically links
+[MuPDF](https://mupdf.com/) (AGPL-3.0-or-later) through the `mupdf` and `mupdf-sys` crates (AGPL-3.0).
+So any binary built from this repository, including one built by `cargo install`, is a combined work
+that may only be distributed under the terms of the
+[GNU AGPL v3](https://www.gnu.org/licenses/agpl-3.0.html):
+
+- Using a binary you built yourself places no extra obligations on you.
+- If you distribute a binary, you must also offer its complete corresponding source code, including
+  MuPDF, under the AGPL.
+- If you modify rextexview and let others use it over a network, the AGPL requires you to offer them
+  the source of your version.
+
+The MIT License still applies to the rextexview source itself, so it can be reused on its own or with a
+PDF library under another license. All other dependencies use permissive licenses (MIT, Apache-2.0,
+BSD, ISC and similar).

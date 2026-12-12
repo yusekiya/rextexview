@@ -4,6 +4,8 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 description = "LaTeX PDF viewer for Rex terminal blocks (Kitty graphics, SyncTeX)"
+# The source is MIT. Binaries link MuPDF statically and fall under the AGPL v3 (see README.md).
+license = "MIT"
 
 [dependencies]
 anyhow = "1"

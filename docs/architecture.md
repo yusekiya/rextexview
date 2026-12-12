@@ -162,8 +162,9 @@ reach it.
   as `haranoaji` for upLaTeX + dvipdfmx).
 - **Math in copied text breaks** (`a²` becomes `a2`, some symbols become replacement characters).
 - **Search** may miss words split by ligatures or line breaks.
-- **License.** MuPDF is AGPL. rextexview links it statically, so its own license must be
-  AGPL-compatible.
+- **License.** The source is MIT, but binaries link MuPDF statically and fall under the AGPL (see
+  the [README](../README.md#license)). Every dependency must therefore have an AGPL v3–compatible
+  license.
 
 ## Future work
 

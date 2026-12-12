@@ -34,6 +34,10 @@ deps/#20_update-mupdf
 There are no releases yet; rextexview is installed from the Git repository. Release branches and tag
 names will be defined together with prebuilt binaries (planned after v1).
 
+Prebuilt binaries are distributed under the AGPL v3 (see the [README](../README.md#license)). Each
+release must include the AGPL v3 text and the MIT `LICENSE`, and must point to the exact source used for
+the build (the tagged commit, whose `Cargo.lock` fixes the MuPDF version).
+
 ## 2. Commit messages
 
 ### Format
@@ -99,6 +103,7 @@ Co-Authored-By: <model name> <noreply@anthropic.com>
 - Add a `## Post-apply actions` section when something must be done by hand after merging (for example,
   updating the Rex trust rule).
 - Write `Closes #<issue number>` in the body to close an issue.
+- Contributions are accepted under the MIT License, the same as the rest of the source.
 
 ## 4. Direct commits to `main`
 
@@ -122,3 +127,6 @@ release cannot slip in.
   releases are usually found and yanked within days.
 - New dependency crates need a discussion in the issue first: give the reason and the alternative of
   writing the code in place, with its size.
+- A new dependency must have a license that is compatible with the AGPL v3, because binaries combine
+  it with MuPDF (MIT, Apache-2.0, BSD, ISC, MPL-2.0, LGPL-3.0, GPL-3.0 and AGPL-3.0 are fine; GPL-2.0-only
+  is not).
