@@ -40,9 +40,14 @@ To build:
 
 ## Install
 
+Install the latest release:
+
 ```sh
-cargo install --locked --git https://github.com/yusekiya/rextexview
+cargo install --locked --git https://github.com/yusekiya/rextexview --tag v0.1.0
 ```
+
+Leave out `--tag` to build the latest commit on `main` instead.
+Releases and their notes are listed on [GitHub Releases](https://github.com/yusekiya/rextexview/releases).
 
 The command with the `--locked` option builds with the exact dependency versions and checksums in `Cargo.lock`.
 Without `--locked`, `cargo install` resolves the newest versions instead.
@@ -54,7 +59,7 @@ Without `--locked`, `cargo install` resolves the newest versions instead.
 > ```sh
 > export LIBCLANG_PATH="$(nix build --no-link --print-out-paths nixpkgs#llvmPackages.libclang.lib)/lib"
 > nix shell nixpkgs#clang nixpkgs#gnumake nixpkgs#binutils -c \
->   cargo install --locked --git https://github.com/yusekiya/rextexview
+>   cargo install --locked --git https://github.com/yusekiya/rextexview --tag v0.1.0
 > ```
 
 ## Usage

@@ -19,6 +19,7 @@
 | `refactor` | Code improvements without behavior changes |
 | `test` | Adding or changing tests |
 | `deps` | Dependency updates (`Cargo.toml` / `Cargo.lock`) |
+| `release` | Preparing a release (title: the version, for example `v0.2.0`) |
 
 ### Examples
 
@@ -27,16 +28,27 @@ feature/#12_outline-view
 fix/#15_selection-lost-after-reload
 docs/#8_remote-setup-guide
 deps/#20_update-mupdf
+release/#7_v0.1.0
 ```
 
 ### Releases and tags
 
-There are no releases yet; rextexview is installed from the Git repository. Release branches and tag
-names will be defined together with prebuilt binaries (planned after v1).
+Releases are source-only: a tag and a GitHub Release with notes, without prebuilt binaries. Users
+build a release with `cargo install --tag` (see the [README](../README.md#install)); the tagged
+`Cargo.lock` fixes every dependency, MuPDF included, so a tag always builds the same code.
 
-Prebuilt binaries are distributed under the AGPL v3 (see the [README](../README.md#license)). Each
-release must include the AGPL v3 text and the MIT `LICENSE`, and must point to the exact source used for
-the build (the tagged commit, whose `Cargo.lock` fixes the MuPDF version).
+- Versions follow [Semantic Versioning](https://semver.org/). While the version is 0.x, a minor
+  release may change the command line, `config.toml` or the socket API; say so in the release notes.
+- Tags are `v<version>` (for example `v0.1.0`) and point to the merge commit of the release pull
+  request on `main`.
+- A release is prepared on a `release` branch with an issue: bump `version` in `Cargo.toml` (this
+  changes only rextexview's own entry in `Cargo.lock`) and update the tag in the README install
+  example. After the merge, the maintainer creates the tag and the GitHub Release.
+
+Prebuilt binaries are planned after v1 and will be distributed under the AGPL v3 (see the
+[README](../README.md#license)). Each such release must include the AGPL v3 text and the MIT
+`LICENSE`, and must point to the exact source used for the build (the tagged commit, whose
+`Cargo.lock` fixes the MuPDF version).
 
 ## 2. Commit messages
 
