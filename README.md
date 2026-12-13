@@ -1,14 +1,14 @@
 # rextexview
 
 A PDF viewer for writing LaTeX, built to run in a terminal block of [Rex](https://www.superlogical.com/rex/).
-It draws pages with the Kitty graphics protocol, uses vim-style keys, and links the PDF to your editor with SyncTeX.
+rextexview draws pages with the Kitty graphics protocol, uses vim-style keys, and links the PDF to your editor with SyncTeX.
 
 - Continuous scrolling across pages, fit-width / fit-page / zoom
 - Search with `/` and `?`
 - Automatic reload when the PDF is rebuilt, keeping your position
 - SyncTeX forward search from your editor, and inverse search by double-click or `gs`
 - Text selection with the mouse
-- Rex integration: opens next to the editor, labels its block, shows its status in the tab header, and comes back after a Rex restart
+- Rex integration: the viewer opens next to the editor, sets a block label, shows status in the tab header, and comes back after a Rex restart
 - Works the same on a remote host running a Rex server
 
 Outside Rex (for example in Ghostty), rextexview works as a plain viewer without the Rex integration.
@@ -42,8 +42,8 @@ To build:
 cargo install --locked --git https://github.com/yusekiya/rextexview
 ```
 
-The command with the `--locked` option builds with the exact dependency versions and checksums in `Cargo.lock`;
-without it, `cargo install` resolves the newest versions instead.
+The command with the `--locked` option builds with the exact dependency versions and checksums in `Cargo.lock`.
+Without `--locked`, `cargo install` resolves the newest versions instead.
 
 > [!NOTE]
 > **Rust from Nix on Linux:** the build script cannot load the system libclang (`libstdc++.so.6: cannot open shared object file`).
@@ -85,9 +85,9 @@ rextexview also works with other editors, including ones without SyncTeX support
 
 - **Forward search.** Have the editor run
   `rextexview forward --line <line> --tex <tex file> <pdf file>`, for example from a key binding, a
-  task, or its LaTeX plugin's external viewer setting.
+  task, or the external viewer setting of the editor's LaTeX plugin.
 - **Inverse search.** Set `inverse.command` to a command that opens `{file}` at `{line}` in the editor
-  (see [configuration](docs/configuration.md#inverse)). It must return at once, because the viewer
+  (see [configuration](docs/configuration.md#inverse)). The command must return at once, because the viewer
   stops a command that keeps running; use the editor's "do not wait" option if it has one.
 
 Opening the viewer automatically and returning focus after an inverse search work only when the editor runs in a Rex block.
@@ -106,7 +106,7 @@ rex.set("resume.trust.rextexview", {
 })
 ```
 
-The first element must be the absolute path of the `rextexview` binary; change it if you use another build.
+The first element must be the absolute path of the `rextexview` binary; change the path if you use another build.
 The rule accepts PDFs under your home directory only. See [Rex integration](docs/rex-integration.md#restoring-the-viewer-after-a-rex-restart) for details.
 
 ### Keys
