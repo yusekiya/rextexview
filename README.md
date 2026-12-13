@@ -17,9 +17,12 @@ Outside Rex (for example in Ghostty), rextexview works as a plain viewer without
 
 To run:
 
-- A terminal with the Kitty graphics protocol
-- TeX Live (`synctex`) for forward and inverse search
-- (For PDFs with CJK fonts) The CJK fonts must be embedded
+- A terminal with the Kitty graphics protocol that reports its size in pixels
+- For forward and inverse search:
+  - TeX Live (`synctex`)
+  - PDFs compiled with `-synctex=1`
+- (Only for PDFs with CJK fonts) The CJK fonts must be embedded
+  (see [constraints](docs/architecture.md#constraints-and-known-limitations))
 
 To build:
 

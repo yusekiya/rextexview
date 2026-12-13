@@ -49,4 +49,4 @@ Afterwards, list the changed crates and versions before committing.
 
 ## Environment
 
-Build and runtime requirements are in `README.md#requirements`; the editor setup is in `README.md#neovim--vimtex`. Both macOS (Apple Silicon) and Linux (x86_64) must work.
+Build and runtime requirements are in `README.md#requirements`; the editor setup is in `README.md#vimtex-integration` and `README.md#other-editors`. Both macOS (Apple Silicon) and Linux (x86_64) must work.

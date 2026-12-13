@@ -63,4 +63,5 @@ These follow from what SyncTeX records, and other SyncTeX viewers behave the sam
 
 ## Editor setup
 
-See the [README](../README.md#neovim--vimtex).
+See the README: [VimTeX integration](../README.md#vimtex-integration) and
+[other editors](../README.md#other-editors).
