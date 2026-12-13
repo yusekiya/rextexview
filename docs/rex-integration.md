@@ -30,8 +30,8 @@ reported command. The viewer reports:
 ```
 <absolute path of rextexview> open <absolute path of the PDF> [--synctex-dir <dir>] --page <N>
 ```
- 
-The rule to add is in the [README](../README.md#rex-setup). 
+
+The rule to add is in the [README](../README.md#rex-setup).
 
 Check the configuration with the following steps:
 
@@ -41,7 +41,7 @@ Check the configuration with the following steps:
    `"trusted":true`. If it shows `"untrusted_reason":"no_rule"`, the binary path or the PDF location
    does not match.
 
-Notes on writing it:
+Notes on writing the rule:
 
 - **Use the absolute path of the binary.** Rex 1.0.1 does not match a rule that names only
   `rextexview` against an absolute-path report. `~` is not expanded in that position, so build the path
