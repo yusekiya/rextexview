@@ -30,8 +30,18 @@ reported command. The viewer reports:
 ```
 <absolute path of rextexview> open <absolute path of the PDF> [--synctex-dir <dir>] --page <N>
 ```
+ 
+The rule to add is in the [README](../README.md#rex-setup). 
 
-The rule to add, and how to check it, are in the [README](../README.md#rex-setup). Notes on writing it:
+Check the configuration with the following steps:
+
+1. `rex config check` lists `rextexview (init.lua:…)` under resume rules, without warnings.
+2. `rex config reload` loads it into the running server.
+3. With a viewer open, `rex block call -b tex:<pdf file name> program_resume_records` shows
+   `"trusted":true`. If it shows `"untrusted_reason":"no_rule"`, the binary path or the PDF location
+   does not match.
+
+Notes on writing it:
 
 - **Use the absolute path of the binary.** Rex 1.0.1 does not match a rule that names only
   `rextexview` against an absolute-path report. `~` is not expanded in that position, so build the path

@@ -1,17 +1,15 @@
 # rextexview
 
-A PDF viewer for writing LaTeX, built to run in a terminal block of
-[Rex](https://www.superlogical.com/rex/). It draws pages with the Kitty graphics protocol, uses
-vim-style keys, and links the PDF to your editor with SyncTeX.
+A PDF viewer for writing LaTeX, built to run in a terminal block of [Rex](https://www.superlogical.com/rex/).
+It draws pages with the Kitty graphics protocol, uses vim-style keys, and links the PDF to your editor with SyncTeX.
 
-- Continuous scrolling across pages, fit-width / fit-page / zoom, and a dark mode
-- Search with `/` and `?`, including Japanese text
+- Continuous scrolling across pages, fit-width / fit-page / zoom
+- Search with `/` and `?`
 - Automatic reload when the PDF is rebuilt, keeping your position
-- SyncTeX forward search from Neovim + VimTeX, and inverse search by double-click
-- Text selection with the mouse, copied to the clipboard with `y`
-- Rex integration: opens next to the editor, labels its block, shows its status in the tab header, and
-  comes back after a Rex restart
-- Works the same on a remote Linux host running a Rex server
+- SyncTeX forward search from your editor, and inverse search by double-click or typing `gs` with searched text
+- Text selection with the mouse
+- Rex integration: opens next to the editor, labels its block, shows its status in the tab header, and comes back after a Rex restart
+- Works the same on a remote host running a Rex server
 
 Outside Rex (for example in Ghostty), rextexview works as a plain viewer without the Rex integration.
 
@@ -19,14 +17,11 @@ Outside Rex (for example in Ghostty), rextexview works as a plain viewer without
 
 To run:
 
-- A terminal with the Kitty graphics protocol that reports its size in pixels. Tested in Rex and
-  Ghostty.
-- TeX Live (`synctex`) for forward and inverse search. Compile with `-synctex=1`.
-- PDFs with embedded CJK fonts. Japanese text in PDFs without embedded fonts is not shown or searched
-  correctly; use LuaLaTeX, or select an embedded family with `kanji-config-updmap` (for example
-  `haranoaji`) for upLaTeX + dvipdfmx.
+- A terminal with the Kitty graphics protocol
+- TeX Live (`synctex`) for forward and inverse search
+- (For PDFs with CJK fonts) The CJK fonts must be embedded
 
-To build (the `mupdf` crate compiles MuPDF from source):
+To build:
 
 - Rust 1.89 or later
 - A C/C++ compiler, `make` and libclang
@@ -44,30 +39,31 @@ To build (the `mupdf` crate compiles MuPDF from source):
 cargo install --locked --git https://github.com/yusekiya/rextexview
 ```
 
-`--locked` builds with the exact dependency versions and checksums in `Cargo.lock`; without it,
-`cargo install` resolves the newest versions instead. The first build takes about a minute because it
-compiles MuPDF.
+The command with the `--locked` option builds with the exact dependency versions and checksums in `Cargo.lock`;
+without it, `cargo install` resolves the newest versions instead.
 
-**Rust from Nix on Linux:** the build script cannot load the system libclang (`libstdc++.so.6: cannot
-open shared object file`). Use clang and libclang from Nix:
 
-```sh
-export LIBCLANG_PATH="$(nix build --no-link --print-out-paths nixpkgs#llvmPackages.libclang.lib)/lib"
-nix shell nixpkgs#clang nixpkgs#gnumake nixpkgs#binutils -c \
-  cargo install --locked --git https://github.com/yusekiya/rextexview
-```
+> [!NOTE]
+> **Rust from Nix on Linux:** the build script cannot load the system libclang (`libstdc++.so.6: cannot open shared object file`).
+> Use clang and libclang from Nix:
+> 
+> ```sh
+> export LIBCLANG_PATH="$(nix build --no-link --print-out-paths nixpkgs#llvmPackages.libclang.lib)/lib"
+> nix shell nixpkgs#clang nixpkgs#gnumake nixpkgs#binutils -c \
+>   cargo install --locked --git https://github.com/yusekiya/rextexview
+> ```
 
 ## Usage
 
 ### Open a PDF
 
 ```sh
-rextexview open main.pdf             # options: --page N, --synctex-dir DIR
+rextexview open main.pdf   # options: --page N, --synctex-dir DIR
 ```
 
 Quit with `q`.
 
-### Neovim + VimTeX
+### VimTeX integration
 
 ```lua
 vim.g.vimtex_view_method = 'general'
@@ -75,19 +71,33 @@ vim.g.vimtex_view_general_viewer = 'rextexview'
 vim.g.vimtex_view_general_options = 'forward --line @line --tex @tex @pdf'
 ```
 
-The command `:VimtexView` shows the current line in the viewer with a red dot.
-Inside Rex, if no viewer has the PDF open, one opens to the right of the editor and focus stays in the editor.
-Double-click a word in the viewer (or press `gs`) to jump back to the source line in Neovim.
+- The `:VimtexView` command shows the current line in the viewer with a red dot
+- Inside Rex, viewer opens to the right if not already open, and focus stays in the editor
 
-Inverse search runs `nvim --headless -c "VimtexInverseSearch …"`, so VimTeX must be loaded at startup,
-not lazily. To use another editor, change `inverse.command` (see
-[configuration](docs/configuration.md#inverse)).
+> [!NOTE]
+> VimTeX needs to be loaded on startup, not lazily, in order for inverse search to work.
+
+
+### Other editors
+
+The `rextexview` command also support other editors, even for editors without SyncTeX support.
+
+- **Forward search.** Have the editor run
+  `rextexview forward --line <line> --tex <tex file> <pdf file>`, for example from a key binding, a
+  task, or its LaTeX plugin's external viewer setting.
+- **Inverse search.** Set `inverse.command` to a command that opens `{file}` at `{line}` in the editor
+  (see [configuration](docs/configuration.md#inverse)). It must return at once, because the viewer
+  stops a command that keeps running; use the editor's "do not wait" option if it has one.
+
+Opening the viewer in Rex and returning focus after an inverse search work only when the editor runs in a Rex block.
+With an editor outside Rex, such as a GUI editor, open the viewer first with `rextexview open`,
+because `forward` reports an error when no viewer has the PDF open.
 
 ### Rex setup
 
-Everything works without changes to Rex's configuration, except restoring the viewer after a Rex
-restart. For that, add a trust rule to `~/.config/rex/init.lua`. For a binary installed with
-`cargo install`:
+Everything works with default Rex's configuration, except restoring the viewer after a Rex restart.
+For that, add a trust rule to `~/.config/rex/init.lua`.
+For a binary installed with `cargo install`:
 
 ```lua
 rex.set("resume.trust.rextexview", {
@@ -95,18 +105,8 @@ rex.set("resume.trust.rextexview", {
 })
 ```
 
-The first element must be the absolute path of the `rextexview` you run; change it if you use another
-build (for example `target/release/rextexview` in a clone). The rule accepts PDFs under your home
-directory only. Then:
-
-1. `rex config check` lists `rextexview (init.lua:…)` under resume rules, without warnings.
-2. `rex config reload` loads it into the running server.
-3. With a viewer open, `rex block call -b tex:<pdf file name> program_resume_records` shows
-   `"trusted":true`. If it shows `"untrusted_reason":"no_rule"`, the binary path or the PDF location
-   does not match.
-
-Why the rule looks like this, and rules for other cases (`--synctex-dir`, PDFs outside your home
-directory, a remote host): [Rex integration](docs/rex-integration.md#restoring-the-viewer-after-a-rex-restart).
+The first element must be the absolute path of the `rextexview`; change it if you use another build.
+The rule accepts PDFs under your home directory only. See [Rex integration](docs/rex-integration.md#restoring-the-viewer-after-a-rex-restart) for details.
 
 ### Keys
 
