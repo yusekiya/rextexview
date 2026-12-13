@@ -3,7 +3,7 @@
 A PDF viewer for writing LaTeX, built to run in a terminal block of [Rex](https://www.superlogical.com/rex/).
 rextexview draws pages with the Kitty graphics protocol, uses vim-style keys, and links the PDF to your editor with SyncTeX.
 
-https://github.com/user-attachments/assets/37ba1e27-130b-4319-ad39-4da4dbdc4da3
+https://github.com/user-attachments/assets/2aa1034c-d96f-457f-901d-d0c7cee3169d
 
 - Continuous scrolling across pages, fit-width / fit-page / zoom
 - Search with `/` and `?`
