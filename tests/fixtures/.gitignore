@@ -5,3 +5,7 @@
 *.pdf
 *.synctex.gz
 *Notes.bib
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
