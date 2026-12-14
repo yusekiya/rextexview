@@ -160,6 +160,16 @@ Methods: `info`, `goto_page`, `forward_search`, `search`, `reload`.
 
 Optional, in `~/.config/rextexview/config.toml`. See [docs/configuration.md](docs/configuration.md).
 
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [SyncTeX](docs/synctex.md)
+- [Rex integration and remote hosts](docs/rex-integration.md)
+- [Configuration](docs/configuration.md)
+- [Testing](docs/testing.md)
+- [Git conventions](docs/git_conventions.md)
+- [Documentation policy](docs/documentation.md)
+
 ## Similar projects
 
 Other terminal PDF viewers with SyncTeX support. rextexview is built around Rex;
@@ -171,16 +181,6 @@ outside Rex, one of these may fit better.
   SyncTeX both ways with Neovim, and a helper for SSH sessions.
 - [tui_pdf](https://github.com/debasish-raychawdhuri/tui_pdf): Kitty, Sixel and iTerm2 graphics with a
   halfblock fallback, for terminals without Kitty graphics; SyncTeX both ways with Neovim.
-
-## Documentation
-
-- [Architecture](docs/architecture.md)
-- [SyncTeX](docs/synctex.md)
-- [Rex integration and remote hosts](docs/rex-integration.md)
-- [Configuration](docs/configuration.md)
-- [Testing](docs/testing.md)
-- [Git conventions](docs/git_conventions.md)
-- [Documentation policy](docs/documentation.md)
 
 ## License
 
