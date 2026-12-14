@@ -160,6 +160,18 @@ Methods: `info`, `goto_page`, `forward_search`, `search`, `reload`.
 
 Optional, in `~/.config/rextexview/config.toml`. See [docs/configuration.md](docs/configuration.md).
 
+## Similar projects
+
+Other terminal PDF viewers with SyncTeX support. rextexview is built around Rex;
+outside Rex, one of these may fit better.
+
+- [proof-term](https://github.com/kano5266/proof-term): Kitty graphics in Ghostty and kitty,
+  SyncTeX both ways with VimTeX, and support for tmux and SSH.
+- [pdfterm](https://github.com/DavidLapous/pdfterm): Kitty graphics in kitty, Ghostty and WezTerm,
+  SyncTeX both ways with Neovim, and a helper for SSH sessions.
+- [tui_pdf](https://github.com/debasish-raychawdhuri/tui_pdf): Kitty, Sixel and iTerm2 graphics with a
+  halfblock fallback, for terminals without Kitty graphics; SyncTeX both ways with Neovim.
+
 ## Documentation
 
 - [Architecture](docs/architecture.md)
